@@ -95,10 +95,12 @@ do SIRHOSP:
 - cada foto traz `cycle_seq`, o número de sequência do ciclo servido (inteiro,
   estritamente crescente); o par (`captured_at`, `cycle_seq`) identifica a foto
   sem depender de relógio;
-- apenas linhas de paciente são listadas (`prontuario` não vazio);
+- apenas linhas de paciente são listadas (`prontuario` não vazio),
+  deduplicadas de modo que cada `prontuario` apareça no máximo uma vez
+  (contrato v1.2);
 - a ordem é estável entre polls (setor, código de setor, leito, prontuário),
   então o mesmo estado de banco devolve payload idêntico;
-- `row_count` é igual ao tamanho de `patients`.
+- `row_count` é igual ao tamanho de `patients` (já deduplicado).
 
 ### 4.1 Forma da resposta
 
@@ -144,17 +146,17 @@ opaco — não deduza dele nada além da ordem entre ciclos servidos.
 Todos os campos vêm do registro de censo sem transformação de negócio; a
 normalização de valores é responsabilidade do consumidor.
 
-| Campo                 | Tipo               | Regra                                                                           |
-| --------------------- | ------------------ | ------------------------------------------------------------------------------- |
-| `setor_codigo`        | string             | código do setor; **repete entre setores distintos**                             |
-| `setor`               | string             | descrição do setor; **identidade de setor é o par (`setor_codigo`, `setor`)**   |
-| `leito`               | string             | identificador do leito; pode ser vazio (a origem lista pacientes sem leito)     |
-| `prontuario`          | string             | chave do paciente; nunca vazio nas linhas devolvidas                            |
-| `nome`                | string             | nome do paciente; nunca vazio nas linhas devolvidas                             |
-| `bed_status`          | enum               | `occupied`, `empty`, `maintenance`, `reserved` ou `isolation`                   |
-| `especialidade`       | string             | informativa; pode ser vazia                                                     |
-| `source_admission_at` | ISO 8601 ou `null` | início da internação na origem; `null` quando a origem informou apenas a data   |
-| `source_movement_at`  | ISO 8601 ou `null` | última movimentação na origem; `null` quando não há hora ou não há movimentação |
+| Campo                 | Tipo               | Regra                                                                            |
+| --------------------- | ------------------ | -------------------------------------------------------------------------------- |
+| `setor_codigo`        | string             | código do setor; **repete entre setores distintos**                              |
+| `setor`               | string             | descrição do setor; **identidade de setor é o par (`setor_codigo`, `setor`)**    |
+| `leito`               | string             | identificador do leito; pode ser vazio (a origem lista pacientes sem leito)      |
+| `prontuario`          | string             | chave do paciente; nunca vazio e **único por foto** nas linhas devolvidas (v1.2) |
+| `nome`                | string             | nome do paciente; nunca vazio nas linhas devolvidas                              |
+| `bed_status`          | enum               | `occupied`, `empty`, `maintenance`, `reserved` ou `isolation`                    |
+| `especialidade`       | string             | informativa; pode ser vazia                                                      |
+| `source_admission_at` | ISO 8601 ou `null` | início da internação na origem; `null` quando a origem informou apenas a data    |
+| `source_movement_at`  | ISO 8601 ou `null` | última movimentação na origem; `null` quando não há hora ou não há movimentação  |
 
 Todo timestamp vem com offset explícito (`Z` ou `±HH:MM`); na stack atual o
 servidor emite `+00:00`, então converta para o fuso local ao exibir. Nunca há
@@ -166,8 +168,17 @@ Regras obrigatórias que o consumidor pode assumir:
   internação, `source_admission_at` é `null`; nunca `00:00` sintético;
 - setores que reaproveitam o mesmo `setor_codigo` permanecem distinguíveis pelo
   par com `setor`; não colapse setores por código isolado;
+- **unicidade por `prontuario` (v1.2)**: quando o ciclo contém mais de uma linha
+  com o mesmo `prontuario`, o servidor seleciona deterministicamente uma única
+  linha vencedora na seguinte ordem de precedência:
+  1. `bed_status == "occupied"`;
+  2. `source_movement_at` mais recente (não-nulo vence `null`);
+  3. `source_admission_at` mais recente (não-nulo vence `null`);
+  4. `leito` não vazio, depois `especialidade` não vazia;
+  5. registro capturado mais tarde no ciclo;
 - uma linha de paciente sem nome faz o servidor recusar a foto inteira com
-  `500 internal_error`; o servidor nunca omite a linha nem inventa um nome.
+  `500 internal_error` (validação executada antes da deduplicação); o servidor
+  nunca omite a linha nem inventa um nome.
 
 ### 4.3 Chamadas de exemplo
 

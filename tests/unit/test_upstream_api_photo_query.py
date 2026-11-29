@@ -19,7 +19,7 @@ import pytest
 
 from apps.census.models import BedStatus, CensusSnapshot
 from apps.ingestion.models import IngestionRun
-from apps.upstream_api.photo import build_current_photo
+from apps.upstream_api.photo import InvalidPhotoRow, build_current_photo
 
 BAHIA = ZoneInfo("America/Bahia")
 BASE_CAPTURED_AT = datetime(2026, 9, 6, 8, 0, tzinfo=BAHIA)
@@ -45,6 +45,10 @@ def _row(
     setor: str = "SETOR EXEMPLO",
     setor_codigo: str = "640",
     leito: str = "I10CA",
+    bed_status: str = BedStatus.OCCUPIED,
+    especialidade: str = "",
+    source_admission_at: datetime | None = None,
+    source_movement_at: datetime | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         ingestion_run=run,
@@ -54,7 +58,10 @@ def _row(
         leito=leito,
         prontuario=prontuario,
         nome=nome,
-        bed_status=BedStatus.OCCUPIED,
+        bed_status=bed_status,
+        especialidade=especialidade,
+        source_admission_at=source_admission_at,
+        source_movement_at=source_movement_at,
     )
 
 
@@ -186,3 +193,166 @@ def test_non_census_intents_are_not_eligible():
     _row(other_intent, BASE_CAPTURED_AT + timedelta(hours=6), prontuario="0000002")
 
     assert _photo_prontuarios() == {"0000001"}
+
+
+def test_same_bed_divergent_admission_prefers_newest_admission():
+    run = _run()
+    older_adm = BASE_CAPTURED_AT - timedelta(days=5)
+    newer_adm = BASE_CAPTURED_AT - timedelta(days=1)
+    _row(run, BASE_CAPTURED_AT, prontuario="0000001", source_admission_at=older_adm)
+    winner = _row(run, BASE_CAPTURED_AT, prontuario="0000001", source_admission_at=newer_adm)
+
+    photo = build_current_photo()
+
+    assert photo is not None
+    assert len(photo.rows) == 1
+    assert photo.rows[0].pk == winner.pk
+    assert photo.rows[0].source_admission_at == newer_adm
+
+
+def test_different_bed_divergent_movement_prefers_newest_movement():
+    run = _run()
+    adm = BASE_CAPTURED_AT - timedelta(days=2)
+    older_mov = BASE_CAPTURED_AT - timedelta(hours=3)
+    newer_mov = BASE_CAPTURED_AT - timedelta(minutes=15)
+    _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        setor="ENFERMARIA A",
+        setor_codigo="640",
+        leito="A01",
+        source_admission_at=adm,
+        source_movement_at=older_mov,
+    )
+    winner = _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        setor="UTI ADULTO",
+        setor_codigo="700",
+        leito="U02",
+        source_admission_at=adm,
+        source_movement_at=newer_mov,
+    )
+
+    photo = build_current_photo()
+
+    assert photo is not None
+    assert len(photo.rows) == 1
+    assert photo.rows[0].pk == winner.pk
+    assert photo.rows[0].leito == "U02"
+
+
+def test_occupied_beats_non_occupied_even_with_newer_movement():
+    run = _run()
+    winner = _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        bed_status=BedStatus.OCCUPIED,
+        source_movement_at=BASE_CAPTURED_AT - timedelta(hours=2),
+    )
+    _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        bed_status=BedStatus.RESERVED,
+        source_movement_at=BASE_CAPTURED_AT - timedelta(minutes=5),
+    )
+
+    photo = build_current_photo()
+
+    assert photo is not None
+    assert [row.pk for row in photo.rows] == [winner.pk]
+
+
+def test_equal_timestamps_tie_break_by_leito_especialidade_and_pk():
+    run = _run()
+    # Non-empty leito beats empty leito
+    _row(run, BASE_CAPTURED_AT, prontuario="0000001", leito="", especialidade="CIV")
+    win_leito = _row(run, BASE_CAPTURED_AT, prontuario="0000001", leito="A01", especialidade="")
+
+    # Non-empty especialidade beats empty especialidade when both have leito
+    _row(run, BASE_CAPTURED_AT, prontuario="0000002", leito="B01", especialidade="")
+    win_esp = _row(run, BASE_CAPTURED_AT, prontuario="0000002", leito="B01", especialidade="NEF")
+
+    # Greatest pk wins when all else is equal
+    _row(run, BASE_CAPTURED_AT, prontuario="0000003", leito="C01", especialidade="CIV")
+    win_pk = _row(run, BASE_CAPTURED_AT, prontuario="0000003", leito="C01", especialidade="CIV")
+
+    photo = build_current_photo()
+
+    assert photo is not None
+    assert len(photo.rows) == 3
+    assert {row.prontuario: row.pk for row in photo.rows} == {
+        "0000001": win_leito.pk,
+        "0000002": win_esp.pk,
+        "0000003": win_pk.pk,
+    }
+
+
+def test_divergent_non_empty_names_collapse_deterministically_option_a():
+    run = _run()
+    _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        nome="PACIENTE ALFA",
+        source_movement_at=BASE_CAPTURED_AT - timedelta(hours=2),
+    )
+    winner = _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        nome="RN DE PACIENTE ALFA",
+        source_movement_at=BASE_CAPTURED_AT - timedelta(minutes=10),
+    )
+
+    photo = build_current_photo()
+
+    assert photo is not None
+    assert [row.pk for row in photo.rows] == [winner.pk]
+
+
+def test_blank_name_still_fails_before_deduplication():
+    run = _run()
+    _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        nome="PACIENTE VALIDO",
+        source_movement_at=BASE_CAPTURED_AT - timedelta(minutes=10),
+    )
+    _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        nome="   ",
+        source_movement_at=BASE_CAPTURED_AT - timedelta(hours=5),
+    )
+
+    with pytest.raises(InvalidPhotoRow):
+        build_current_photo()
+
+
+def test_whitespace_padded_prontuario_deduplicates_without_mutating_snapshots():
+    run = _run()
+    _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario=" 0000001 ",
+        source_admission_at=BASE_CAPTURED_AT - timedelta(days=3),
+    )
+    winner = _row(
+        run,
+        BASE_CAPTURED_AT,
+        prontuario="0000001",
+        source_admission_at=BASE_CAPTURED_AT - timedelta(days=1),
+    )
+
+    photo = build_current_photo()
+
+    assert photo is not None
+    assert [row.pk for row in photo.rows] == [winner.pk]
+    assert CensusSnapshot.objects.filter(ingestion_run=run).count() == 2

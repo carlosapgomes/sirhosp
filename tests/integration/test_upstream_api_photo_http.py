@@ -185,7 +185,7 @@ def test_rows_order_by_sector_code_bed_and_prontuario():
     ]
 
 
-def test_duplicate_row_keys_order_by_primary_key_and_stay_stable():
+def test_duplicate_row_keys_collapse_to_greatest_pk_and_stay_stable():
     run = _run()
     _row(run, especialidade="CIV")
     _row(run, especialidade="NEF")
@@ -193,7 +193,8 @@ def test_duplicate_row_keys_order_by_primary_key_and_stay_stable():
     first = _photo()
     second = _photo()
 
-    assert [row["especialidade"] for row in first["patients"]] == ["CIV", "NEF"]
+    assert first["row_count"] == 1
+    assert [row["especialidade"] for row in first["patients"]] == ["NEF"]
     assert first == second
 
 
@@ -374,3 +375,151 @@ def test_flagged_portal_session_is_not_redirected_on_the_api():
     assert api_response.json()["error"]["code"] == "unauthorized"
     assert portal_response.status_code == 302
     assert portal_response["Location"] == "/perfil/"
+
+
+def test_photo_deduplicates_mixed_conflicts_and_logs_sanitized_aggregates(caplog):
+    run = _run()
+    # 1) Same bed, divergent source_admission_at -> newest admission wins
+    _row(
+        run,
+        prontuario="0000101",
+        nome="PACIENTE ALFA",
+        setor="CLINICA MEDICA",
+        setor_codigo="640",
+        leito="A01",
+        source_admission_at=CAPTURED_AT - timedelta(days=5),
+    )
+    _row(
+        run,
+        prontuario="0000101",
+        nome="PACIENTE ALFA",
+        setor="CLINICA MEDICA",
+        setor_codigo="640",
+        leito="A01",
+        source_admission_at=CAPTURED_AT - timedelta(days=1),
+    )
+    # 2) Different bed, divergent source_movement_at -> newest movement wins
+    _row(
+        run,
+        prontuario="0000102",
+        nome="PACIENTE BETA",
+        setor="CLINICA MEDICA",
+        setor_codigo="640",
+        leito="A02",
+        source_admission_at=CAPTURED_AT - timedelta(days=2),
+        source_movement_at=CAPTURED_AT - timedelta(hours=3),
+    )
+    _row(
+        run,
+        prontuario="0000102",
+        nome="PACIENTE BETA",
+        setor="UTI ADULTO",
+        setor_codigo="700",
+        leito="U01",
+        source_admission_at=CAPTURED_AT - timedelta(days=2),
+        source_movement_at=CAPTURED_AT - timedelta(minutes=15),
+    )
+    # 3) Divergent non-empty name (Option A) -> collapses deterministically
+    _row(
+        run,
+        prontuario="0000103",
+        nome="PACIENTE GAMA",
+        setor="CIRURGIA GERAL",
+        setor_codigo="650",
+        leito="C01",
+        source_movement_at=CAPTURED_AT - timedelta(hours=2),
+    )
+    _row(
+        run,
+        prontuario="0000103",
+        nome="RN DE PACIENTE GAMA",
+        setor="CIRURGIA GERAL",
+        setor_codigo="650",
+        leito="C01",
+        source_movement_at=CAPTURED_AT - timedelta(minutes=5),
+    )
+
+    with caplog.at_level(logging.INFO, logger="apps.upstream_api"):
+        photo = _photo()
+
+    assert set(photo) == {"captured_at", "cycle_seq", "row_count", "patients"}
+    assert photo["row_count"] == len(photo["patients"]) == 3
+    by_prontuario = {row["prontuario"]: row for row in photo["patients"]}
+    assert set(by_prontuario) == {"0000101", "0000102", "0000103"}
+    assert datetime.fromisoformat(by_prontuario["0000101"]["source_admission_at"]) == (
+        CAPTURED_AT - timedelta(days=1)
+    )
+    assert by_prontuario["0000102"]["leito"] == "U01"
+    assert by_prontuario["0000103"]["nome"] == "RN DE PACIENTE GAMA"
+
+    dedup_records = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "apps.upstream_api"
+        and "upstream_api_photo_dedup" in record.getMessage()
+    ]
+    assert len(dedup_records) == 1
+    fields = dict(re.findall(r"(\w+)=(\S+)", dedup_records[0]))
+    assert fields == {
+        "cycle_seq": str(run.pk),
+        "raw_rows": "6",
+        "unique_rows": "3",
+        "dropped_total": "3",
+        "dropped_same_bed": "2",
+        "dropped_different_bed": "1",
+        "dropped_divergent_name": "1",
+    }
+    for forbidden in (
+        "0000101",
+        "0000102",
+        "0000103",
+        "PACIENTE ALFA",
+        "PACIENTE BETA",
+        "PACIENTE GAMA",
+        "A01",
+        "A02",
+        "U01",
+        "C01",
+        "CLINICA MEDICA",
+        "UTI ADULTO",
+        "CIRURGIA GERAL",
+    ):
+        assert forbidden not in caplog.text
+
+
+def test_unique_photo_emits_no_deduplication_log(caplog):
+    run = _run()
+    _row(run, prontuario="0000201", nome="PACIENTE UNICO")
+
+    with caplog.at_level(logging.INFO, logger="apps.upstream_api"):
+        photo = _photo()
+
+    assert photo["row_count"] == 1
+    dedup_records = [
+        record
+        for record in caplog.records
+        if record.name == "apps.upstream_api"
+        and "upstream_api_photo_dedup" in record.getMessage()
+    ]
+    assert dedup_records == []
+
+
+def test_blank_name_duplicate_still_fails_the_whole_photo():
+    run = _run()
+    _row(
+        run,
+        prontuario="0000301",
+        nome="PACIENTE VALIDO",
+        source_movement_at=CAPTURED_AT - timedelta(minutes=10),
+    )
+    _row(
+        run,
+        prontuario="0000301",
+        nome="",
+        source_movement_at=CAPTURED_AT - timedelta(hours=5),
+    )
+
+    response = _client().get(PHOTO_URL)
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
