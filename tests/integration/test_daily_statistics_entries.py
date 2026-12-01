@@ -77,6 +77,7 @@ BAHIA_TZ = ZoneInfo("America/Bahia")
 
 DAY = date(2026, 9, 15)
 PREVIOUS_DAY = DAY - timedelta(days=1)
+NEXT_DAY = DAY + timedelta(days=1)
 ACTIVATION = date(2026, 9, 1)
 
 
@@ -491,6 +492,32 @@ def _materialize(
         activation_date=ACTIVATION,
         origin_policy=policy,
     ).report
+
+
+def _materialize_on(
+    local_date: date,
+    *,
+    policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
+) -> DailyStatisticsReport:
+    """Materialize the ready revision of ``local_date`` under ``policy``."""
+    return materialize_daily_statistics(
+        local_date=local_date,
+        activation_date=ACTIVATION,
+        origin_policy=policy,
+    ).report
+
+
+def _patient_lines(code: str, bed: str) -> list[_CensusLine]:
+    """Base lines plus the synthetic patient in ``code`` with internal origin."""
+    return _base_lines() + [
+        _occupied(
+            code=code,
+            bed=bed,
+            record=PATIENT_RECORD,
+            name=PATIENT_NAME,
+            origem=INTERNAL_ORIGINS[0],
+        )
+    ]
 
 
 def _single_event(report: DailyStatisticsReport, record: str) -> DailyStatisticsEvent:
@@ -1619,3 +1646,168 @@ class TestEventLedgerIdentity:
                     detected_at=event.detected_at,
                     fingerprint="f" * 64,
                 )
+
+
+class TestBoundarySubstitutionPartition:
+    """R4 (3B): no photograph sits between D's closing and D+1's opening.
+
+    Each scenario materializes both days and proves, from the persisted
+    events' detection intervals, that the night transition belongs to
+    D+1 as a direct anchor→opening pair.
+    """
+
+    def _transfer(
+        self, report: DailyStatisticsReport
+    ) -> DailyStatisticsEvent:
+        return _event_of_kind(
+            report, PATIENT_RECORD, DailyStatisticsEventKind.INTERNAL_TRANSFER
+        )
+
+    def test_straddler_closes_d_and_anchors_next_day(self, catalog):
+        policy = _policy(hospital_internal=INTERNAL_ORIGINS)
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(PREVIOUS_DAY, 23, 30),
+            finished_at=OPENING_AT,
+            lines=_base_lines(),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 17, 30),
+            finished_at=_bahia(DAY, 18, 0),
+            lines=_base_lines(),
+        )
+        straddler = _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 19, 55),
+            finished_at=_bahia(DAY, 20, 5),
+            lines=_patient_lines(GERAL_CODE, "900-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 0, 40),
+            finished_at=_bahia(NEXT_DAY, 1, 30),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 21, 0),
+            finished_at=_bahia(NEXT_DAY, 21, 30),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+        assert straddler is not None
+
+        day_report = _materialize_on(DAY, policy=policy)
+        next_report = _materialize_on(NEXT_DAY, policy=policy)
+
+        assert "boundary_closing_substituted" in day_report.quality_warnings_json
+        day_event = self._transfer(day_report)
+        assert day_event.detected_at == _bahia(DAY, 20, 5)
+        next_event = self._transfer(next_report)
+        assert next_event.detected_not_before == _bahia(DAY, 20, 5)
+        assert next_event.detected_at == _bahia(NEXT_DAY, 1, 30)
+
+    def test_same_day_five_minutes_beats_travessia_fifty_five(self, catalog):
+        policy = _policy(hospital_internal=INTERNAL_ORIGINS)
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(PREVIOUS_DAY, 23, 30),
+            finished_at=OPENING_AT,
+            lines=_base_lines(),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 19, 30),
+            finished_at=_bahia(DAY, 19, 55),
+            lines=_patient_lines(GERAL_CODE, "900-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 23, 50),
+            finished_at=_bahia(NEXT_DAY, 0, 55),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 21, 0),
+            finished_at=_bahia(NEXT_DAY, 21, 30),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+
+        day_report = _materialize_on(DAY, policy=policy)
+        next_report = _materialize_on(NEXT_DAY, policy=policy)
+
+        assert "boundary_closing_substituted" in day_report.quality_warnings_json
+        next_event = self._transfer(next_report)
+        assert next_event.detected_not_before == _bahia(DAY, 19, 55)
+        assert next_event.detected_at == _bahia(NEXT_DAY, 0, 55)
+
+    def test_first_travessia_closes_d_second_opens_next_day(self, catalog):
+        policy = _policy(hospital_internal=INTERNAL_ORIGINS)
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(PREVIOUS_DAY, 23, 30),
+            finished_at=OPENING_AT,
+            lines=_base_lines(),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 23, 50),
+            finished_at=_bahia(NEXT_DAY, 0, 15),
+            lines=_patient_lines(GERAL_CODE, "900-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 0, 10),
+            finished_at=_bahia(NEXT_DAY, 0, 45),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 21, 0),
+            finished_at=_bahia(NEXT_DAY, 21, 30),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+
+        day_report = _materialize_on(DAY, policy=policy)
+        next_report = _materialize_on(NEXT_DAY, policy=policy)
+
+        assert "boundary_closing_substituted" in day_report.quality_warnings_json
+        next_event = self._transfer(next_report)
+        assert next_event.detected_not_before == _bahia(NEXT_DAY, 0, 15)
+        assert next_event.detected_at == _bahia(NEXT_DAY, 0, 45)
+
+    def test_normal_night_stays_a_direct_pair(self, catalog):
+        policy = _policy(hospital_internal=INTERNAL_ORIGINS)
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(PREVIOUS_DAY, 23, 30),
+            finished_at=OPENING_AT,
+            lines=_base_lines(),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 21, 0),
+            finished_at=CLOSING_AT,
+            lines=_patient_lines(GERAL_CODE, "900-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 0, 0),
+            finished_at=_bahia(NEXT_DAY, 0, 30),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(NEXT_DAY, 21, 0),
+            finished_at=_bahia(NEXT_DAY, 21, 30),
+            lines=_patient_lines(EMERGENCY_CODE, "940-A"),
+        )
+
+        day_report = _materialize_on(DAY, policy=policy)
+        next_report = _materialize_on(NEXT_DAY, policy=policy)
+
+        assert "boundary_closing_substituted" not in day_report.quality_warnings_json
+        next_event = self._transfer(next_report)
+        assert next_event.detected_not_before == CLOSING_AT
+        assert next_event.detected_at == _bahia(NEXT_DAY, 0, 30)

@@ -11,6 +11,15 @@ accepted census photographs:
 - **anchor**: the last accepted census extraction run completed before the
   opening started; it is only a comparison base and never day evidence.
 
+When a boundary window has no accepted census, the boundary may be
+substituted by the nearest accepted photograph within the declared cap
+(opening: same day at/after 03:00; closing: same day before midnight,
+gap clamped at zero from 20:00, or a coordinated travessia in
+``[D+1 00:00, D+1 01:00)``). A substituted
+closing of D ends D's chain and anchors D+1 (forced), with D+1's
+opening strictly after it. Substitution codes are quality warnings
+emitted only for complete days, after opening/closing distinction passes.
+
 A census extraction run is *accepted* only when it succeeded, owns one complete
 snapshot photograph (existing sector-coverage gate) whose rows resolve to that
 single execution, and resolves the exact official occupancy measurement of the
@@ -27,6 +36,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.db.models import QuerySet
 
 from apps.census.models import CensusSnapshot, OccupancyMeasurement
@@ -62,6 +72,21 @@ INCOMPLETE_OPENING_EQUALS_CLOSING = "closing_not_distinct_from_opening"
 
 QUALITY_MISSING_ANCHOR = "missing_accepted_anchor_census"
 """Quality degradation: no accepted census precedes the opening."""
+
+QUALITY_BOUNDARY_OPENING_SUBSTITUTED = "boundary_opening_substituted"
+"""Quality degradation: the opening boundary was substituted same-day."""
+
+QUALITY_BOUNDARY_CLOSING_SUBSTITUTED = "boundary_closing_substituted"
+"""Quality degradation: the closing boundary was substituted."""
+
+SUBSTITUTION_CAP_SETTING = "STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS"
+"""Setting that declares the maximum boundary substitution gap, in hours."""
+
+DEFAULT_SUBSTITUTION_CAP_HOURS = 6
+"""Default substitution cap: six hours from the window edge."""
+
+TRAVESSIA_WINDOW_END = time(1, 0)
+"""Travessia window end (exclusive): 01:00 of the next local day."""
 
 _ONE_DAY = timedelta(days=1)
 
@@ -108,8 +133,24 @@ def select_daily_statistics_window(local_date: date) -> DailyStatisticsWindow:
         A :class:`DailyStatisticsWindow` with the selected boundaries, the
         structured reasons of an incomplete day and any quality warnings.
     """
-    opening = _first_accepted(_opening_candidates(local_date))
+    cap = _substitution_cap()
+    previous_closing = (
+        _previous_substituted_closing(local_date, cap) if cap else None
+    )
+
+    opening = _first_accepted_after(_opening_candidates(local_date), previous_closing)
+    opening_substituted = False
+    if opening is None and cap is not None:
+        opening = _opening_substitute(local_date, cap)
+        opening_substituted = opening is not None
+
     closing = _first_accepted(_closing_candidates(local_date))
+    closing_substituted = False
+    if closing is None and cap is not None:
+        closing_substitute = _closing_substitute(local_date, cap)
+        if closing_substitute is not None:
+            closing = closing_substitute[0]
+            closing_substituted = True
 
     incomplete_reasons: list[str] = []
     if opening is None:
@@ -123,12 +164,28 @@ def select_daily_statistics_window(local_date: date) -> DailyStatisticsWindow:
         incomplete_reasons.append(INCOMPLETE_OPENING_EQUALS_CLOSING)
 
     anchor: AcceptedCensus | None = None
-    quality_warnings: list[str] = []
+    missing_anchor = False
     if opening is not None:
-        # The anchor only exists relative to the opening photograph.
-        anchor = _first_accepted(_anchor_candidates(opening.run))
-        if anchor is None:
-            quality_warnings.append(QUALITY_MISSING_ANCHOR)
+        # The anchor only exists relative to the opening photograph. The
+        # previous day's substituted closing (any pool) ends its chain and
+        # is forced as this day's anchor, even when the opening started
+        # before it finished.
+        if previous_closing is not None:
+            anchor = previous_closing
+        else:
+            anchor = _first_accepted(_anchor_candidates(opening.run))
+            missing_anchor = anchor is None
+
+    quality_warnings: list[str] = []
+    if not incomplete_reasons:
+        # Substitution codes are emitted only after distinction passes:
+        # a refused day never retains a substitution code.
+        if opening_substituted:
+            quality_warnings.append(QUALITY_BOUNDARY_OPENING_SUBSTITUTED)
+        if closing_substituted:
+            quality_warnings.append(QUALITY_BOUNDARY_CLOSING_SUBSTITUTED)
+    if missing_anchor:
+        quality_warnings.append(QUALITY_MISSING_ANCHOR)
 
     return DailyStatisticsWindow(
         local_date=local_date,
@@ -194,6 +251,172 @@ def _first_accepted(
         if accepted is not None:
             return accepted
     return None
+
+
+def _first_accepted_after(
+    candidates: QuerySet[IngestionRun],
+    previous_closing: AcceptedCensus | None,
+) -> AcceptedCensus | None:
+    """First accepted census strictly posterior to ``previous_closing``, if any.
+
+    A census that closed the previous day by substitution never opens
+    the next day, and no census completed at or before it may open that
+    day either: the photograph chain must stay strictly increasing.
+    """
+    for run in candidates:
+        if previous_closing is not None and (
+            run.pk == previous_closing.run.pk
+            or run.finished_at is None
+            or run.finished_at <= previous_closing.run.finished_at  # type: ignore[operator]
+        ):
+            continue
+        accepted = _accepted_census(run)
+        if accepted is not None:
+            return accepted
+    return None
+
+
+def _substitution_cap() -> timedelta | None:
+    """Declared substitution cap, or ``None`` when substitution is off.
+
+    The setting is read with a declared default so selection stays
+    deterministic before the setting is propagated everywhere; a
+    non-positive or non-integer value disables every pool (fail-closed).
+    """
+    raw = getattr(settings, SUBSTITUTION_CAP_SETTING, DEFAULT_SUBSTITUTION_CAP_HOURS)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return None
+    return timedelta(hours=raw)
+
+
+def _accepted_finished_between(start: datetime, end: datetime) -> list[AcceptedCensus]:
+    """Accepted censuses completed in ``[start, end)``, earliest first."""
+    accepted: list[AcceptedCensus] = []
+    candidates = _succeeded_census_runs().filter(
+        finished_at__gte=start,
+        finished_at__lt=end,
+    ).order_by("finished_at", "pk")
+    for run in candidates:
+        census = _accepted_census(run)
+        if census is not None:
+            accepted.append(census)
+    return accepted
+
+
+def _best_substitute(
+    pairs: list[tuple[AcceptedCensus, timedelta]],
+) -> AcceptedCensus | None:
+    """Best substitute: smallest gap, then most recent, then largest pk."""
+    best: AcceptedCensus | None = None
+    best_gap: timedelta | None = None
+    for census, gap in pairs:
+        if best is None or best_gap is None:
+            best, best_gap = census, gap
+        elif gap < best_gap or (
+            gap == best_gap
+            and (
+                census.run.finished_at > best.run.finished_at  # type: ignore[operator]
+                or (
+                    census.run.finished_at == best.run.finished_at
+                    and census.run.pk > best.run.pk
+                )
+            )
+        ):
+            best, best_gap = census, gap
+    return best
+
+
+def _opening_substitute(local_date: date, cap: timedelta) -> AcceptedCensus | None:
+    """Nearest accepted census of ``local_date`` completed at/after 03:00.
+
+    The substitute never comes from the previous day: borrowing it
+    would count a transition that already belongs to that day.
+    """
+    edge = _bahia_instant(local_date, OPENING_WINDOW_END)
+    pairs = [
+        (census, census.run.finished_at - edge)  # type: ignore[operator]
+        for census in _accepted_finished_between(
+            edge, _bahia_instant(local_date + _ONE_DAY, time(0, 0))
+        )
+        if census.run.finished_at - edge <= cap  # type: ignore[operator]
+    ]
+    return _best_substitute(pairs)
+
+
+def _closing_substitute(
+    local_date: date, cap: timedelta
+) -> tuple[AcceptedCensus, bool] | None:
+    """Best closing substitute of ``local_date`` and whether it crossed days.
+
+    Two pools compete by gap: same-day censuses completed before
+    midnight (gap clamped at zero from 20:00, so a census started
+    before 20:00 and completed after it is a legitimate candidate
+    with gap zero) and the coordinated travessia in ``[00:00, 01:00)``
+    of the next day. The winner is always the last photograph of the
+    day or the first of the travessia, so no photograph sits between
+    the closing and the next opening.
+    """
+    closing_edge = _bahia_instant(local_date, CLOSING_WINDOW_START)
+    next_midnight = _bahia_instant(local_date + _ONE_DAY, time(0, 0))
+    pairs: list[tuple[AcceptedCensus, timedelta, bool]] = []
+    for census in _accepted_finished_between(
+        _bahia_instant(local_date, time(0, 0)), next_midnight
+    ):
+        gap = max(
+            timedelta(0),
+            closing_edge - census.run.finished_at,  # type: ignore[operator]
+        )
+        if gap <= cap:
+            pairs.append((census, gap, False))
+    for census in _accepted_finished_between(
+        next_midnight, _bahia_instant(local_date + _ONE_DAY, TRAVESSIA_WINDOW_END)
+    ):
+        gap = census.run.finished_at - next_midnight  # type: ignore[operator]
+        if gap <= cap:
+            pairs.append((census, gap, True))
+    best = _best_substitute([(census, gap) for census, gap, _ in pairs])
+    if best is None:
+        return None
+    crossed = next(flag for census, _, flag in pairs if census.run.pk == best.run.pk)
+    return best, crossed
+
+
+def _previous_substituted_closing(
+    local_date: date, cap: timedelta
+) -> AcceptedCensus | None:
+    """Census that closed the previous day by substitution, if any.
+
+    The previous day is re-evaluated purely over accepted census runs,
+    without reading any materialized report: its substituted closing
+    (same-day or travessia pool) anchors ``local_date`` and is never
+    its opening. The previous day's own opening is reproduced with
+    the same rule, chained through the day before, so an incomplete
+    previous day never consumes a census. Short-circuits when the
+    previous day already has a real closing.
+    """
+    previous_day = local_date - _ONE_DAY
+    if _first_accepted(_closing_candidates(previous_day)) is not None:
+        return None
+    previous_opening = _first_accepted(_opening_candidates(previous_day))
+    if previous_opening is not None:
+        # Only a real opening can be displaced by the day before's
+        # substituted closing; a substituted opening never is, so the
+        # chain stops at the first day without a real opening.
+        previous_consumed = _previous_substituted_closing(previous_day, cap)
+        previous_opening = _first_accepted_after(
+            _opening_candidates(previous_day), previous_consumed
+        )
+    if previous_opening is None:
+        previous_opening = _opening_substitute(previous_day, cap)
+    if previous_opening is None:
+        return None
+    previous_closing = _closing_substitute(previous_day, cap)
+    if previous_closing is None:
+        return None
+    candidate, _crossed_days = previous_closing
+    if candidate.run.pk == previous_opening.run.pk:
+        return None
+    return candidate
 
 
 def _accepted_census(run: IngestionRun) -> AcceptedCensus | None:
