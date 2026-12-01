@@ -186,6 +186,43 @@ docker compose --env-file .env -f compose.hospital.yml ps
 curl -fsS http://127.0.0.1:8000/health/
 ```
 
+### Disciplina de upgrade: janela segura e retomada verificada
+
+O upgrade pausa os produtores de dados (`census_orchestrator` e a cadência
+horária de reconciliação) por 0,5–2,5 h. O relatório estatístico diário exige
+um censo aceito na janela de **abertura [00:00, 03:00)** e outro na de
+**fechamento [20:00, 00:00)**, America/Bahia — uma pausa que cruze uma dessas
+janelas deixa o dia **permanentemente** sem estatística (o censo é captura de
+ponto no tempo; não há extração retroativa). Motivação registrada: o upgrade
+da rc.51 em 29/11/2026 perdeu a sessão do operador no passo de retomada e os
+produtores ficaram parados por 19 h — 29/11 e 30/11 ficaram sem relatório com
+`missing_accepted_closing_census` e `missing_accepted_opening_census`
+respectivamente.
+
+A disciplina é mecânica, de propósito (lição virou enforcement, não memória):
+
+1. **Preflight de janela segura** — antes de parar qualquer produtor, execute
+   `deploy/upgrade-preflight.sh`. Ele recusa iniciar a pausa fora de
+   `[03:00, 17:30)` America/Bahia (pior caso de 2,5 h encosta em 20:00) e
+   confirma que há produtores a pausar e db healthy. `--force` declara que o
+   operador assume retomar os produtores antes da próxima fronteira.
+2. **Retomada sobrevivente à sessão** — a retomada pertence ao systemd, não
+   à sessão que executou o upgrade: `systemctl start
+sirhosp-resume-producers.service` (idempotente, re-executável). A unidade
+   sobe o `census_orchestrator`, ativa a cadência horária e executa o gate;
+   se algo não subir, ela termina `failed` no systemd — visível em
+   `systemctl status`, em vez de um upgrade silenciosamente incompleto.
+3. **Gate final obrigatório** — todo runbook de upgrade termina com
+   `deploy/verify-producers.sh` (somente leitura): reprova o upgrade se o
+   orchestrator não estiver executando ou o timer não estiver ativo. Upgrade
+   sem gate verde não está concluído.
+
+Se a sessão cair no meio do upgrade, a retomada não depende dela: reconecte,
+conclua os passos pendentes e dispare a unidade de retomada. Os três
+artefatos (`upgrade-preflight.sh`, `verify-producers.sh`,
+`sirhosp-resume-producers.service`) são assets das releases e são baixados
+junto com os demais no passo de download do runbook.
+
 ### Atualização para um novo release
 
 Baixe e leia o runbook anexado à mesma tag antes de iniciar. Ele contém

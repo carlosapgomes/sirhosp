@@ -1,0 +1,40 @@
+# SIRHOSP — Retomada de produtores pós-upgrade, sobrevivente a queda de
+# sessão (OASF). Motivação registrada: o upgrade rc.51 (29/11/2026) perdeu a
+# sessão root do operador exatamente no passo de retomada e os produtores
+# ficaram parados por 19h — a janela de fechamento de 29/11 e a de abertura
+# de 30/11 não tiveram censo aceito e os dois dias ficaram permanentemente
+# sem estatística diária. Este service one-shot move a retomada para o
+# systemd: qualquer sessão (inclusive uma reconectada) executa
+# `systemctl start sirhosp-resume-producers.service` e a unidade sobrevive à
+# sessão que a disparou.
+# A unidade é idempotente e segura para re-execução: `docker compose up -d`
+# de um serviço já no ar é no-op e `systemctl start` de um timer já ativo é
+# no-op. Ela nunca pausa nada, nunca toca em imagens ou versões e nunca
+# decide upgrade: retoma `census_orchestrator` e a cadência horária de
+# reconciliação exatamente como o runbook manda, e então executa o gate
+# `verify-producers.sh` — se algum produtor não subir, a unidade termina
+# com estado `failed` no systemd, visível em `systemctl status` e no
+# journal, em vez de um upgrade silenciosamente incompleto.
+# O gate de entrada correspondente (janela segura para PAUSAR produtores)
+# é o `deploy/upgrade-preflight.sh`, executado antes de qualquer parada.
+# Saída integral em journal, com identificador próprio, apenas estados de
+# serviços e contagens técnicas — sem identidade clínica.
+[Unit]
+Description=SIRHOSP — Retomada de produtores pós-upgrade com verificação (sobrevivente a queda de sessão)
+Documentation=https://github.com/carlosapgomes/sirhosp
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# docker compose exige acesso ao socket do Docker.
+User=root
+WorkingDirectory=/srv/apps/prisma
+ExecStart=/bin/bash -c '/usr/bin/docker compose --env-file /srv/apps/prisma/.env -f /srv/apps/prisma/compose.hospital.yml up -d census_orchestrator && /usr/bin/systemctl start sirhosp-stale-reconciliation.timer && /srv/apps/prisma/deploy/verify-producers.sh'
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sirhosp-resume-producers
+
+[Install]
+WantedBy=multi-user.target

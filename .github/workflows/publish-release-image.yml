@@ -119,6 +119,8 @@ jobs:
           UPGRADE_ASSET="docs/releases/${RELEASE_TAG}-upgrade.md"
           SCHEDULER_ASSET="deploy/exit-reconciliation-scheduler.sh"
           PREFLIGHT_ASSET="deploy/daily-statistics-activation-preflight.sh"
+          UPGRADE_PREFLIGHT_ASSET="deploy/upgrade-preflight.sh"
+          VERIFY_PRODUCERS_ASSET="deploy/verify-producers.sh"
           SYSTEMD_ASSETS=(
             deploy/systemd/sirhosp-discharges.service
             deploy/systemd/sirhosp-discharges.timer
@@ -128,11 +130,14 @@ jobs:
             deploy/systemd/sirhosp-stale-reconciliation.timer
             deploy/systemd/sirhosp-daily-statistics.service
             deploy/systemd/sirhosp-daily-statistics.timer
+            deploy/systemd/sirhosp-resume-producers.service
           )
           test -f compose.hospital.yml
           test -f "${UPGRADE_ASSET}"
           test -f "${SCHEDULER_ASSET}"
           test -f "${PREFLIGHT_ASSET}"
+          test -f "${UPGRADE_PREFLIGHT_ASSET}"
+          test -f "${VERIFY_PRODUCERS_ASSET}"
           for asset in "${SYSTEMD_ASSETS[@]}"; do
             test -f "${asset}"
           done
@@ -147,7 +152,8 @@ jobs:
           fi
           gh release create "$RELEASE_TAG" compose.hospital.yml "${UPGRADE_ASSET}" \
             "${SCHEDULER_ASSET}" "${SYSTEMD_ASSETS[@]}" \
-            "${PREFLIGHT_ASSET}" "${release_args[@]}"
+            "${PREFLIGHT_ASSET}" "${UPGRADE_PREFLIGHT_ASSET}" \
+            "${VERIFY_PRODUCERS_ASSET}" "${release_args[@]}"
 
       - name: Generate image metadata
         id: metadata
