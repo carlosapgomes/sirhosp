@@ -503,7 +503,31 @@ def _census_chain(*, window: DailyStatisticsWindow) -> tuple[ChainPhotograph, ..
         )
     )
     chain.append(closing)
+    _validate_chain_monotonicity(chain)
     return tuple(chain)
+
+
+def _validate_chain_monotonicity(chain: Sequence[ChainPhotograph]) -> None:
+    """Refuse a census chain whose consecutive photographs invert capture order.
+
+    ``captured_at`` is the detection instant of every pair, so an inversion
+    (``previous.captured_at > photograph.captured_at``) would empty the
+    clinical matching interval ``(not_before, at]`` and break the detection
+    order constraint: failing closed here keeps the refusal explicit instead
+    of silently degrading the matching or exploding opaquely at persistence.
+    The message identifies photographs by run id and instant only — never by
+    clinical content. A monotonic chain (equal instants included) passes
+    unchanged: this guard never reorders or alters the chain.
+    """
+    for previous, photograph in zip(chain, chain[1:]):
+        if previous.captured_at > photograph.captured_at:
+            raise EventDerivationError(
+                "Census chain captured_at is not monotonic: photograph "
+                f"run {previous.run.pk} captured_at "
+                f"{previous.captured_at.isoformat()} is after photograph "
+                f"run {photograph.run.pk} captured_at "
+                f"{photograph.captured_at.isoformat()}."
+            )
 
 
 def _interior_photographs(
