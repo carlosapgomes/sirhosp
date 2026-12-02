@@ -519,7 +519,7 @@ def _validate_chain_monotonicity(chain: Sequence[ChainPhotograph]) -> None:
     clinical content. A monotonic chain (equal instants included) passes
     unchanged: this guard never reorders or alters the chain.
     """
-    for previous, photograph in zip(chain, chain[1:]):
+    for previous, photograph in zip(chain, chain[1:], strict=False):
         if previous.captured_at > photograph.captured_at:
             raise EventDerivationError(
                 "Census chain captured_at is not monotonic: photograph "
