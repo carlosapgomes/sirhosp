@@ -85,6 +85,18 @@ DEFAULT_COLUMN_WIDTH = 8.43
 UNKNOWN_SHEET_MARKER = "sem agrupamento oficial"
 """Cell that identifies the conditional worksheet of a non-official group."""
 
+QUALITY_HEADER_LABEL = "Qualidade do período"
+"""Label of the quality header line written after Data/Revisão."""
+
+NO_DEGRADATION_MARKER = "sem degradação registrada"
+"""Explicit marker shown when the revision carries no quality code."""
+
+_SUBSTITUTION_CODE_BY_BOUNDARY = {
+    "opening": "boundary_opening_substituted",
+    "closing": "boundary_closing_substituted",
+}
+"""Quality code of each substituted boundary, as persisted in the warnings."""
+
 FILENAME_PREFIX = "estatisticas-diarias"
 """Filename stem; the served name carries only the date and the revision."""
 
@@ -349,6 +361,7 @@ def _write_group_sheet(
     )
     _write_cell(worksheet, 2, 1, f"Data do relatório: {report.local_date.isoformat()}")
     _write_cell(worksheet, 2, 2, f"Revisão: {report.revision}")
+    _write_cell(worksheet, 3, 1, _quality_header(report))
 
     cursor = 4
     data_rows = 0
@@ -372,6 +385,36 @@ def _write_group_sheet(
             data_rows += 1
         cursor += 1
     return data_rows
+
+
+def _quality_header(report: DailyStatisticsReport) -> str:
+    """Quality line of one sheet: every code, with substitution gaps.
+
+    Substitution codes carry the gap (one decimal) read from the dedicated
+    ``boundary_substitutions_json`` field; a revision without codes shows the
+    explicit no-degradation marker instead of silence.
+    """
+    codes = list(report.quality_warnings_json or [])
+    if not codes:
+        return f"{QUALITY_HEADER_LABEL}: {NO_DEGRADATION_MARKER}"
+    gaps: dict[str, object] = {}
+    for entry in report.boundary_substitutions_json or []:
+        if not isinstance(entry, dict):
+            continue
+        code = _SUBSTITUTION_CODE_BY_BOUNDARY.get(str(entry.get("boundary")))
+        if code is not None and entry.get("gap_hours") is not None:
+            gaps[code] = entry["gap_hours"]
+    parts: list[str] = []
+    for code in codes:
+        gap = gaps.get(code)
+        if gap is None:
+            parts.append(str(code))
+            continue
+        try:
+            parts.append(f"{code} (gap {float(gap):.1f}h)")  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            parts.append(str(code))
+    return f"{QUALITY_HEADER_LABEL}: {', '.join(parts)}"
 
 
 def _write_cell(
