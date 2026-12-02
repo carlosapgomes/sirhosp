@@ -99,12 +99,36 @@ class AcceptedCensus:
     measurement: OccupancyMeasurement
 
 
+BOUNDARY_OPENING = "opening"
+"""Boundary name of the substituted opening photograph."""
+
+BOUNDARY_CLOSING = "closing"
+"""Boundary name of the substituted closing photograph."""
+
+
+@dataclass(frozen=True)
+class BoundarySubstitution:
+    """One substituted boundary of a complete day and its gap from the edge.
+
+    ``gap`` is the distance between the window edge (03:00 for the opening,
+    20:00 clamped at zero or midnight for the closing) and the substitute
+    photograph completion, which the materializer persists with one decimal
+    of precision.
+    """
+
+    boundary: str
+    census: AcceptedCensus
+    gap: timedelta
+
+
 @dataclass(frozen=True)
 class DailyStatisticsWindow:
     """Deterministic boundaries of one statistical day (Bahia local date).
 
     A day is complete when both mandatory boundaries were selected; it may
     still carry quality warnings when the anchor photograph is absent.
+    Substitutions are exposed only for complete days: a refused day never
+    retains a substitution detail, mirroring the quality codes.
     """
 
     local_date: date
@@ -113,6 +137,7 @@ class DailyStatisticsWindow:
     anchor: AcceptedCensus | None
     incomplete_reasons: tuple[str, ...] = ()
     quality_warnings: tuple[str, ...] = ()
+    boundary_substitutions: tuple[BoundarySubstitution, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -139,18 +164,24 @@ def select_daily_statistics_window(local_date: date) -> DailyStatisticsWindow:
     )
 
     opening = _first_accepted_after(_opening_candidates(local_date), previous_closing)
-    opening_substituted = False
+    opening_substitution: BoundarySubstitution | None = None
     if opening is None and cap is not None:
-        opening = _opening_substitute(local_date, cap)
-        opening_substituted = opening is not None
+        substitute = _opening_substitute(local_date, cap)
+        if substitute is not None:
+            opening, opening_gap = substitute
+            opening_substitution = BoundarySubstitution(
+                boundary=BOUNDARY_OPENING, census=opening, gap=opening_gap
+            )
 
     closing = _first_accepted(_closing_candidates(local_date))
-    closing_substituted = False
+    closing_substitution: BoundarySubstitution | None = None
     if closing is None and cap is not None:
         closing_substitute = _closing_substitute(local_date, cap)
         if closing_substitute is not None:
-            closing = closing_substitute[0]
-            closing_substituted = True
+            closing, _crossed_days, closing_gap = closing_substitute
+            closing_substitution = BoundarySubstitution(
+                boundary=BOUNDARY_CLOSING, census=closing, gap=closing_gap
+            )
 
     incomplete_reasons: list[str] = []
     if opening is None:
@@ -177,13 +208,16 @@ def select_daily_statistics_window(local_date: date) -> DailyStatisticsWindow:
             missing_anchor = anchor is None
 
     quality_warnings: list[str] = []
+    substitutions: list[BoundarySubstitution] = []
     if not incomplete_reasons:
-        # Substitution codes are emitted only after distinction passes:
-        # a refused day never retains a substitution code.
-        if opening_substituted:
+        # Substitution codes and details are emitted only after distinction
+        # passes: a refused day never retains a substitution code or detail.
+        if opening_substitution is not None:
             quality_warnings.append(QUALITY_BOUNDARY_OPENING_SUBSTITUTED)
-        if closing_substituted:
+            substitutions.append(opening_substitution)
+        if closing_substitution is not None:
             quality_warnings.append(QUALITY_BOUNDARY_CLOSING_SUBSTITUTED)
+            substitutions.append(closing_substitution)
     if missing_anchor:
         quality_warnings.append(QUALITY_MISSING_ANCHOR)
 
@@ -194,6 +228,7 @@ def select_daily_statistics_window(local_date: date) -> DailyStatisticsWindow:
         anchor=anchor,
         incomplete_reasons=tuple(incomplete_reasons),
         quality_warnings=tuple(quality_warnings),
+        boundary_substitutions=tuple(substitutions),
     )
 
 
@@ -276,17 +311,45 @@ def _first_accepted_after(
     return None
 
 
+def parse_substitution_cap_hours(raw: object) -> int | None:
+    """Integer hour count of a raw cap value, or ``None`` when not a whole number.
+
+    The setting carries the raw environment string (``config/settings.py``
+    preserves it so a misconfigured value can never prevent Django from
+    starting); integer values set programmatically are accepted as-is, so
+    the same parser serves both paths. Booleans are not hour counts, and a
+    string that is not a whole number (``"abc"``, ``"6.5"``, ``""``) is
+    refused by returning ``None`` instead of raising.
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
 def _substitution_cap() -> timedelta | None:
     """Declared substitution cap, or ``None`` when substitution is off.
 
     The setting is read with a declared default so selection stays
     deterministic before the setting is propagated everywhere; a
     non-positive or non-integer value disables every pool (fail-closed).
+    Materialization refuses such a value explicitly before selection runs;
+    returning ``None`` here keeps direct selection calls fail-closed too.
     """
     raw = getattr(settings, SUBSTITUTION_CAP_SETTING, DEFAULT_SUBSTITUTION_CAP_HOURS)
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+    hours = parse_substitution_cap_hours(raw)
+    if hours is None or hours <= 0:
         return None
-    return timedelta(hours=raw)
+    return timedelta(hours=hours)
 
 
 def _accepted_finished_between(start: datetime, end: datetime) -> list[AcceptedCensus]:
@@ -326,11 +389,14 @@ def _best_substitute(
     return best
 
 
-def _opening_substitute(local_date: date, cap: timedelta) -> AcceptedCensus | None:
+def _opening_substitute(
+    local_date: date, cap: timedelta
+) -> tuple[AcceptedCensus, timedelta] | None:
     """Nearest accepted census of ``local_date`` completed at/after 03:00.
 
     The substitute never comes from the previous day: borrowing it
-    would count a transition that already belongs to that day.
+    would count a transition that already belongs to that day. Returns
+    the substitute census and its gap from the 03:00 edge.
     """
     edge = _bahia_instant(local_date, OPENING_WINDOW_END)
     pairs = [
@@ -340,12 +406,16 @@ def _opening_substitute(local_date: date, cap: timedelta) -> AcceptedCensus | No
         )
         if census.run.finished_at - edge <= cap  # type: ignore[operator]
     ]
-    return _best_substitute(pairs)
+    best = _best_substitute(pairs)
+    if best is None:
+        return None
+    gap = next(gap for census, gap in pairs if census.run.pk == best.run.pk)
+    return best, gap
 
 
 def _closing_substitute(
     local_date: date, cap: timedelta
-) -> tuple[AcceptedCensus, bool] | None:
+) -> tuple[AcceptedCensus, bool, timedelta] | None:
     """Best closing substitute of ``local_date`` and whether it crossed days.
 
     Two pools compete by gap: same-day censuses completed before
@@ -377,8 +447,10 @@ def _closing_substitute(
     best = _best_substitute([(census, gap) for census, gap, _ in pairs])
     if best is None:
         return None
-    crossed = next(flag for census, _, flag in pairs if census.run.pk == best.run.pk)
-    return best, crossed
+    crossed, gap = next(
+        (flag, gap) for census, gap, flag in pairs if census.run.pk == best.run.pk
+    )
+    return best, crossed, gap
 
 
 def _previous_substituted_closing(
@@ -407,13 +479,16 @@ def _previous_substituted_closing(
             _opening_candidates(previous_day), previous_consumed
         )
     if previous_opening is None:
-        previous_opening = _opening_substitute(previous_day, cap)
+        opening_substitute = _opening_substitute(previous_day, cap)
+        previous_opening = (
+            opening_substitute[0] if opening_substitute is not None else None
+        )
     if previous_opening is None:
         return None
     previous_closing = _closing_substitute(previous_day, cap)
     if previous_closing is None:
         return None
-    candidate, _crossed_days = previous_closing
+    candidate, _crossed_days, _gap = previous_closing
     if candidate.run.pk == previous_opening.run.pk:
         return None
     return candidate

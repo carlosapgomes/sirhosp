@@ -43,8 +43,16 @@ Environment=STATISTICS_ACTIVATION_DATE=
 # no .env é repassado como está e recusado pelo comando antes de processar
 # qualquer data (nunca volta silenciosamente para 7).
 Environment=STATISTICS_FINALIZATION_LOOKBACK_DAYS=7
+# Teto (em horas inteiras) da distância entre a borda de uma janela de
+# fronteira ausente e a fotografia aceita que a substitui. O padrão 6 é o
+# mesmo default do Django (`config/settings.py`) e existe para que o valor
+# repassado ao container nunca chegue vazio: um valor fora do intervalo
+# válido 0..11 declarado no .env é repassado como está e recusado pelo
+# comando antes de processar qualquer data (nunca volta silenciosamente
+# para 6). O valor 0 desliga a substituição (fail-closed original).
+Environment=STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS=6
 EnvironmentFile=-/srv/apps/prisma/.env
-ExecStart=/usr/bin/docker compose --env-file /srv/apps/prisma/.env -f /srv/apps/prisma/compose.hospital.yml --profile recovery run --rm -e STATISTICS_ACTIVATION_DATE -e STATISTICS_FINALIZATION_LOOKBACK_DAYS historical_recovery uv run --no-sync python manage.py materialize_daily_statistics --finalize
+ExecStart=/usr/bin/docker compose --env-file /srv/apps/prisma/.env -f /srv/apps/prisma/compose.hospital.yml --profile recovery run --rm -e STATISTICS_ACTIVATION_DATE -e STATISTICS_FINALIZATION_LOOKBACK_DAYS -e STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS historical_recovery uv run --no-sync python manage.py materialize_daily_statistics --finalize
 TimeoutStartSec=1800
 StandardOutput=journal
 StandardError=journal

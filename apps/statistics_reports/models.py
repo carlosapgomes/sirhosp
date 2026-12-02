@@ -118,6 +118,15 @@ class DailyStatisticsReport(models.Model):
             "missing accepted anchor census; aggregate codes only"
         ),
     )
+    boundary_substitutions_json = models.JSONField(
+        default=list,
+        blank=True,
+        help_text=(
+            "Structured detail of each substituted boundary of the selected "
+            "window (boundary, run_id, gap_hours); kept outside the source "
+            "fingerprint because the quality code already represents it"
+        ),
+    )
     generated_at = models.DateTimeField(
         auto_now_add=True,
         help_text="Instant this revision was materialized",

@@ -19,8 +19,11 @@ locks taken by the materializer itself:
 An incomplete day is an operational state, not a build failure: in the batch
 mode it is reported with its structured reasons and the remaining eligible
 dates are still processed, while an explicit ``--date`` refuses it with a
-non-zero exit. Every line written to stdout/stderr carries dates, technical
-run/report IDs, status, aggregate counts and enumerated quality codes only, and
+non-zero exit. An invalid boundary substitution cap
+(``STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS`` outside the integer range
+``0..11``) refuses the whole run before any date is processed. Every line
+written to stdout/stderr carries dates, technical run/report IDs, status,
+aggregate counts and enumerated quality codes only, and
 a failure is reduced to a safe technical token so a raw driver or integrity
 message can never print nominal clinical values. A ``--quality-warning`` value
 outside the closed allowlist is refused without echoing the value, so free text
@@ -40,8 +43,10 @@ from apps.statistics_reports.materialization import (
     OPERATIONAL_QUALITY_CODE_ALLOWLIST,
     DailyStatisticsCloseOutcome,
     DailyStatisticsMaterializationError,
+    InvalidBoundarySubstitutionCapError,
     close_daily_statistics,
     eligible_finalization_dates,
+    validate_boundary_substitution_cap,
 )
 from apps.statistics_reports.origin_policy import DEFAULT_ORIGIN_POLICY
 from apps.statistics_reports.selection import BAHIA_TZ
@@ -94,6 +99,7 @@ class Command(BaseCommand):
                 "--quality-warning is only accepted with --date: --finalize "
                 "never degrades a batch of dates."
             )
+        _validate_substitution_cap()
         activation_date = _activation_date()
         if requested_date is not None:
             self._materialize_requested_date(
@@ -164,6 +170,19 @@ class Command(BaseCommand):
                 f"finalization failed for {failed} of {len(dates)} "
                 "eligible local date(s)"
             )
+
+
+def _validate_substitution_cap() -> None:
+    """Refuse an invalid boundary substitution cap before processing any date.
+
+    The cap is shared by both modes: a misconfigured value must stop the
+    whole run with an explicit error instead of degrading one date at a
+    time inside the batch loop, and it is never silently defaulted.
+    """
+    try:
+        validate_boundary_substitution_cap()
+    except InvalidBoundarySubstitutionCapError as exc:
+        raise CommandError(str(exc)) from exc
 
 
 def _activation_date() -> date:

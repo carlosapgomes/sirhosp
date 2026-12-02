@@ -441,6 +441,7 @@ def test_fallback_service_forwards_the_configured_finalization_lookback() -> Non
     assert set(_forwarded_env_vars(text)) == {
         "STATISTICS_ACTIVATION_DATE",
         LOOKBACK_VAR,
+        "STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS",
     }
     # Repassed by reference: the value comes from the unit environment
     # (``EnvironmentFile`` included), never from a literal inline in the unit.

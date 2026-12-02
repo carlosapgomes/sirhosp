@@ -190,3 +190,13 @@ STATISTICS_ACTIVATION_DATE: date | None = (
 STATISTICS_FINALIZATION_LOOKBACK_DAYS: int = int(
     os.getenv("STATISTICS_FINALIZATION_LOOKBACK_DAYS", "7")
 )
+# Maximum gap, in whole hours, between a missing boundary window edge and the
+# accepted photograph that substitutes it (default: 6, valid range 0-11).
+# ``0`` disables boundary substitution entirely, restoring the original
+# fail-closed behavior. The raw environment string is preserved here on
+# purpose: parsing it at import time would let a misconfigured value prevent
+# Django from starting at all. It is validated and refused with an explicit
+# error at materialization time instead; it is never silently defaulted.
+STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS: str = os.getenv(
+    "STATISTICS_BOUNDARY_SUBSTITUTION_MAX_HOURS", "6"
+)

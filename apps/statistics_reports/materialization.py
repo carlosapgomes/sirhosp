@@ -51,6 +51,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from django.conf import settings
 from django.db import models, transaction
 
 from apps.census.models import CensusSnapshot, OccupancyMeasurement
@@ -72,8 +73,11 @@ from apps.statistics_reports.origin_policy import (
     OriginPolicy,
 )
 from apps.statistics_reports.selection import (
+    DEFAULT_SUBSTITUTION_CAP_HOURS,
+    SUBSTITUTION_CAP_SETTING,
     AcceptedCensus,
     DailyStatisticsWindow,
+    parse_substitution_cap_hours,
     select_daily_statistics_window,
 )
 
@@ -84,6 +88,49 @@ class DailyStatisticsMaterializationError(Exception):
 
 class DateBeforeActivationError(DailyStatisticsMaterializationError):
     """The requested date precedes the declared activation boundary."""
+
+
+class InvalidBoundarySubstitutionCapError(
+    DailyStatisticsMaterializationError
+):
+    """The configured boundary substitution cap is outside ``0..11``.
+
+    The cap is an integer number of hours: ``0`` disables substitution and
+    any value of ``12`` or more could overlap the boundary search bands and
+    invert the day order. An invalid value is refused here, at
+    materialization time, instead of being silently defaulted, so a
+    misconfiguration can never publish a revision with an unintended cap.
+    """
+
+
+MAX_BOUNDARY_SUBSTITUTION_CAP_HOURS = 11
+"""Largest accepted substitution cap; 12 hours or more is refused."""
+
+
+def validate_boundary_substitution_cap() -> int:
+    """Return the configured substitution cap, or refuse it fail-closed.
+
+    Raises:
+        InvalidBoundarySubstitutionCapError: When the setting is not an
+            integer hour count in ``0..11`` (booleans included: ``True`` is
+            not a cap of one hour). The rejected value is deliberately not
+            echoed, mirroring the operational quality code refusal.
+    """
+    raw = getattr(
+        settings, SUBSTITUTION_CAP_SETTING, DEFAULT_SUBSTITUTION_CAP_HOURS
+    )
+    cap = parse_substitution_cap_hours(raw)
+    if cap is None:
+        raise InvalidBoundarySubstitutionCapError(
+            f"{SUBSTITUTION_CAP_SETTING} must be an integer number of "
+            "hours between 0 and 11: nothing is materialized."
+        )
+    if not 0 <= cap <= MAX_BOUNDARY_SUBSTITUTION_CAP_HOURS:
+        raise InvalidBoundarySubstitutionCapError(
+            f"{SUBSTITUTION_CAP_SETTING} must be between 0 and 11 hours: "
+            "nothing is materialized."
+        )
+    return cap
 
 
 class UnknownOperationalQualityCodeError(DailyStatisticsMaterializationError):
@@ -283,6 +330,9 @@ def materialize_daily_statistics(
     Raises:
         DateBeforeActivationError: When ``local_date`` precedes
             ``activation_date``.
+        InvalidBoundarySubstitutionCapError: When the configured boundary
+            substitution cap is not an integer in ``0..11``; the refusal
+            happens before any window is selected or any row is read.
         UnknownOperationalQualityCodeError: When a code outside the closed
             allowlist is supplied; the refusal happens before any window is
             selected or any row is read.
@@ -290,6 +340,7 @@ def materialize_daily_statistics(
             closing census photographs.
     """
     declared_codes = _operational_quality_codes(operational_quality_codes)
+    validate_boundary_substitution_cap()
     if local_date < activation_date:
         raise DateBeforeActivationError(
             f"Local date {local_date.isoformat()} precedes the declared "
@@ -352,6 +403,7 @@ def materialize_daily_statistics(
             fingerprint=fingerprint,
             revision=_next_revision(local_date),
             quality_codes=quality_codes,
+            boundary_substitutions=_boundary_substitutions(window),
         )
         sectors = _create_sectors(report=report, measurement=closing.measurement)
         _create_patients(
@@ -520,6 +572,30 @@ def _sector_payload(
     ]
 
 
+def _boundary_substitutions(
+    window: DailyStatisticsWindow,
+) -> list[dict[str, object]]:
+    """Structured detail of the substituted boundaries of a complete day.
+
+    Each entry names the boundary, the substitute photograph run and the
+    gap from the window edge, with one decimal of precision, so the detail
+    stays legible in the persisted JSON. The detail is deliberately kept
+    out of ``_source_fingerprint``: the substitution code in
+    ``quality_warnings_json`` already represents the degradation, and a
+    detail-only change must not force a new revision.
+    """
+    return [
+        {
+            "boundary": substitution.boundary,
+            "run_id": substitution.census.run.pk,
+            "gap_hours": round(
+                substitution.gap.total_seconds() / 3600, 1
+            ),
+        }
+        for substitution in window.boundary_substitutions
+    ]
+
+
 def _create_report(
     *,
     window: DailyStatisticsWindow,
@@ -527,6 +603,7 @@ def _create_report(
     fingerprint: str,
     revision: int,
     quality_codes: Sequence[str],
+    boundary_substitutions: Sequence[dict[str, object]] = (),
 ) -> DailyStatisticsReport:
     """Persist the ready revision header of one materialized day."""
     assert window.opening is not None
@@ -545,6 +622,7 @@ def _create_report(
         algorithm_version=measurement.algorithm_version,
         source_fingerprint=fingerprint,
         quality_warnings_json=list(quality_codes),
+        boundary_substitutions_json=list(boundary_substitutions),
     )
 
 
