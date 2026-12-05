@@ -58,6 +58,12 @@ SEL_INTERNACOES_TABLE_ROWS = "#tabelaInternacoes\\:resultList_data > tr"
 
 SEL_INTERNACOES_TABLE_BODY = "tbody#tabelaInternacoes\\:resultList_data"
 
+SEL_INTERNACOES_DETAILS_LINK = 'a[title="Detalhes da Internação"]'
+"""Details link that marks a rendered row as an admission row."""
+
+SEL_INTERNACOES_PAGINATOR = ".ui-paginator"
+"""PrimeFaces paginator inside the admissions data table root."""
+
 SEL_ATENDIMENTOS_TABLE_ROWS = "#tabela_resultados\\:resultList_data > tr"
 """Encounter (Atendimentos) table row selector inside ``frame_pol``.
 
@@ -657,6 +663,184 @@ def read_admissions_rows(page: Any) -> list[dict[str, Any]]:
         })
 
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# Structural completeness read of the admissions listing (RSDP-S2, design D3)
+# ---------------------------------------------------------------------------
+
+_LISTING_STRUCTURE_JS = r"""
+() => {
+    const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+    const body = document.getElementById('tabelaInternacoes:resultList_data');
+    if (!body) return { tableFound: false };
+    const root = body.closest('.ui-datatable');
+    if (!root) return { tableFound: true, rootRecognized: false };
+    const rows = Array.from(body.querySelectorAll(':scope > tr'));
+    let admissionRows = 0;
+    let unsupportedRows = 0;
+    let emptyMessage = false;
+    for (const row of rows) {
+        if (row.querySelector('a[title="Detalhes da Internação"]')) {
+            admissionRows += 1;
+            continue;
+        }
+        const cells = Array.from(row.querySelectorAll(':scope > td'));
+        if (cells.length === 1 && cells[0].colSpan > 1
+                && clean(cells[0].textContent).includes('Nenhum registro')) {
+            emptyMessage = true;
+            continue;
+        }
+        unsupportedRows += 1;
+    }
+    const paginator = root ? root.querySelector('.ui-paginator') : null;
+    const pageLinks = paginator
+        ? Array.from(paginator.querySelectorAll('.ui-paginator-page'))
+        : [];
+    const activePage = paginator
+        ? paginator.querySelector('.ui-paginator-page.ui-state-active')
+        : null;
+    const nextPage = paginator
+        ? paginator.querySelector('.ui-paginator-next')
+        : null;
+    const currentRange = paginator
+        ? paginator.querySelector('.ui-paginator-current')
+        : null;
+    const rangeMatch = currentRange
+        ? clean(currentRange.textContent).match(/de\s+(\d+)\s*$/i)
+        : null;
+    const widgets = Object.values(window.PrimeFaces?.widgets || {});
+    const dataTable = widgets.find((widget) => widget.tbody?.[0] === body);
+    const config = dataTable?.cfg?.paginator || {};
+    return {
+        tableFound: true,
+        rootRecognized: true,
+        admissionRows: admissionRows,
+        unsupportedRows: unsupportedRows,
+        emptyMessage: emptyMessage,
+        paginatorPresent: Boolean(paginator),
+        paginatorPageLinks: pageLinks.length,
+        paginatorPageIndex: activePage && /^\d+$/.test(clean(activePage.textContent))
+            ? Number(clean(activePage.textContent)) - 1
+            : null,
+        paginatorNextPresent: Boolean(nextPage),
+        paginatorNextEnabled: Boolean(
+            nextPage
+            && !nextPage.classList.contains('ui-state-disabled')
+            && nextPage.getAttribute('aria-disabled') !== 'true'
+        ),
+        paginatorTotal: rangeMatch ? Number(rangeMatch[1]) : null,
+        configuredTotal: Number.isFinite(config.rowCount)
+            ? config.rowCount
+            : null,
+        virtualScroll: Boolean(
+            (root && (root.querySelector('.ui-virtualscroller')
+                || root.classList.contains('ui-datatable-virtualscroll')))
+            || body.closest('.ui-virtualscroller')
+        ),
+    };
+}
+"""
+"""Structural read of the whole admissions table inside ``frame_pol``.
+
+Reports whether the render body sits inside a recognized ``.ui-datatable``
+root, the rendered admission rows, rows of unexpected shape, the explicit
+empty-listing notice and the PrimeFaces pagination/total state (including
+whether the next control is present at all, which is distinct from it being
+explicitly disabled). It reads no cell content beyond the administrative "no
+records" notice, so no clinical text ever enters memory through this path.
+"""
+
+_LISTING_CONTRACT_MESSAGE = (
+    "Could not read the admission listing structure."
+)
+"""Constant sanitized message for an unusable structural payload."""
+
+
+@dataclass(frozen=True)
+class AdmissionsListingProof:
+    """Structural evidence that the whole admissions listing was considered.
+
+    Each field is a count or a flag of the rendered listing; no patient data,
+    row text, HTML or selector payload is carried. ``root_recognized`` records
+    that the render body belongs to a recognized ``.ui-datatable`` root,
+    ``admission_rows`` counts the rows a canonical admission parser must
+    produce, ``unsupported_rows`` counts rendered rows of unexpected shape,
+    and the pagination/total fields prove (or disprove) that no further page
+    or hidden record exists. ``paginator_next_present`` keeps an absent next
+    control distinguishable from one that is present and explicitly disabled.
+    """
+
+    table_found: bool = False
+    root_recognized: bool = False
+    admission_rows: int = 0
+    unsupported_rows: int = 0
+    empty_message: bool = False
+    paginator_present: bool = False
+    paginator_page_links: int = 0
+    paginator_page_index: int | None = None
+    paginator_next_present: bool = False
+    paginator_next_enabled: bool = False
+    paginator_total: int | None = None
+    configured_total: int | None = None
+    virtual_scroll: bool = False
+
+
+def _proof_int(value: Any) -> int:
+    """Coerce a structural counter, defaulting to zero for absent values."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
+def _proof_optional_int(value: Any) -> int | None:
+    """Coerce an optional structural counter (page index, declared total)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def read_admissions_listing_proof(page: Any) -> AdmissionsListingProof:
+    """Read the structural state of the admissions listing without pages.
+
+    Requires the admissions table to be already rendered (callers bound the
+    wait themselves with :func:`wait_for_admissions_table`) and returns the
+    evidence a caller needs to prove that the whole table was considered.
+    This function deliberately implements no pagination navigation: a listing
+    with additional pages is refused by the caller, never followed.
+
+    Args:
+        page: A Playwright-like ``Page`` with the ``frame_pol`` admissions
+            table already visible.
+
+    Returns:
+        The structural evidence of the listing.
+
+    Raises:
+        NavigationError: If the structural payload is not a readable object.
+            The message is constant and carries no HTML or selector payload.
+    """
+    frame = page.frame(name=SEL_FRAME_POL)
+    if frame is None:
+        return AdmissionsListingProof(table_found=False)
+    payload = frame.evaluate(_LISTING_STRUCTURE_JS)
+    if not isinstance(payload, dict) or "tableFound" not in payload:
+        raise NavigationError(_LISTING_CONTRACT_MESSAGE)
+    return AdmissionsListingProof(
+        table_found=bool(payload.get("tableFound")),
+        root_recognized=bool(payload.get("rootRecognized")),
+        admission_rows=_proof_int(payload.get("admissionRows")),
+        unsupported_rows=_proof_int(payload.get("unsupportedRows")),
+        empty_message=bool(payload.get("emptyMessage")),
+        paginator_present=bool(payload.get("paginatorPresent")),
+        paginator_page_links=_proof_int(payload.get("paginatorPageLinks")),
+        paginator_page_index=_proof_optional_int(payload.get("paginatorPageIndex")),
+        paginator_next_present=bool(payload.get("paginatorNextPresent")),
+        paginator_next_enabled=bool(payload.get("paginatorNextEnabled")),
+        paginator_total=_proof_optional_int(payload.get("paginatorTotal")),
+        configured_total=_proof_optional_int(payload.get("configuredTotal")),
+        virtual_scroll=bool(payload.get("virtualScroll")),
+    )
 
 
 def wait_for_encounters_table(

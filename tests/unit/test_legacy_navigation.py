@@ -397,6 +397,7 @@ class FakeNavigationFrame:
         self._eval_results: dict[str, list[dict]] = {}
         self._visible_selectors: set[str] = set()
         self._evaluate_result: dict[str, str] = {}
+        self._routed_evaluate_results: dict[str, Any] = {}
         self._evaluate_calls: list[str] = []
         self._wait_timeouts: list[int] = []
         self._click_timeouts: list[int] = []
@@ -496,6 +497,17 @@ class FakeNavigationFrame:
         """Register the dict returned by frame.evaluate() (demographics read)."""
         self._evaluate_result = dict(result)
 
+    def set_evaluate_result_for(self, expression: str, result: Any) -> None:
+        """Register the payload ``frame.evaluate()`` returns for one expression.
+
+        Additive: frames with no registered expression keep returning the
+        ``set_evaluate_result`` payload (or ``{}``), so every existing test is
+        unaffected. Used by callers that evaluate more than one script on the
+        same frame (e.g. the structural listing read and the demographics
+        read).
+        """
+        self._routed_evaluate_results[expression] = result
+
     def _record_wait(self, state: str, timeout: int) -> None:  # noqa: ARG002
         self._wait_timeouts.append(timeout)
         self._action_timeouts.append(timeout)
@@ -511,6 +523,8 @@ class FakeNavigationFrame:
     def evaluate(self, expression: str, arg: Any = None) -> Any:  # noqa: ARG002
         """Simulate Playwright's frame.evaluate(expression, arg)."""
         self._evaluate_calls.append(expression)
+        if expression in self._routed_evaluate_results:
+            return self._routed_evaluate_results[expression]
         return dict(self._evaluate_result)
 
     @property
