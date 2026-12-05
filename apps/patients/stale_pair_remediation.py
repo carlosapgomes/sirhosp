@@ -20,6 +20,11 @@ database write and no job scheduling. Source confirmation reads the source
 through the ingestion connector but persists nothing, and the bounded apply
 arrives in a later slice. Exclusions and refusals never repair relations or
 clinical pendencies; they only block the pair for this operation.
+
+RSDP-S3 adds one pure bridge (:func:`pair_merge_authorization`): a capture
+that :func:`decide_pair_confirmation` confirmed in this invocation becomes the
+``AdmissionSourceConfirmation``/fingerprint pair the merge re-validates under
+row locks. It performs no I/O and is consumed by the apply wiring of RSDP-S4.
 """
 
 from __future__ import annotations
@@ -32,7 +37,12 @@ from typing import Optional
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import connection
 
-from apps.patients.admission_merge import build_relation_registry
+from apps.patients.admission_merge import (
+    AdmissionSourceConfirmation,
+    SourceEpisode,
+    build_relation_registry,
+    source_confirmation_fingerprint,
+)
 from apps.patients.models import (
     Admission,
     AdmissionSourceAlias,
@@ -419,6 +429,88 @@ def decide_pair_confirmation(
     ):
         return PERIOD_MISMATCH
     return CONFIRMATION_CONFIRMED
+
+
+# ---------------------------------------------------------------------------
+# Bridge from the confirmed capture to the merge contract (RSDP-S3)
+# ---------------------------------------------------------------------------
+
+_PAIR_EPISODE_KEY = "pair-confirmed-episode"
+"""Structural digest component of the derived merge episode.
+
+The S2 capture deliberately carries no source admission key, and
+``SourceEpisode.source_admission_key`` only participates inside the SHA-256
+fingerprint (it is never stored, logged or audited). A constant structural
+value keeps the key out of the domain bridge without fabricating source
+evidence.
+"""
+
+
+class PairConfirmationNotConfirmed(Exception):
+    """The pair was not confirmed; no merge authorization may be derived."""
+
+
+@dataclass(frozen=True)
+class PairMergeAuthorization:
+    """Merge-contract view of one confirmed pair (D5 application input)."""
+
+    confirmation: AdmissionSourceConfirmation
+    fingerprint: str
+
+
+def pair_merge_authorization(
+    *,
+    patient_record: str,
+    period: StalePairPeriod,
+    capture: SourceHistoryCapture,
+    decision: str,
+) -> PairMergeAuthorization:
+    """Translate one confirmed S2 capture into the merge contract.
+
+    ``decision`` must be the value :func:`decide_pair_confirmation` returned
+    for the same ``period`` and ``capture`` in this invocation; anything but
+    ``confirmed`` refuses instead of deriving an authorization. The freshness
+    instant stays the provider's real ``captured_at``: no local admission
+    timestamp is ever used as source evidence.
+    """
+    if decision != CONFIRMATION_CONFIRMED:
+        raise PairConfirmationNotConfirmed(
+            "The source confirmation did not confirm this pair; refusing to "
+            "derive a merge authorization."
+        )
+    episodes_on_date = [
+        episode
+        for episode in capture.episodes
+        if _local_date(episode.starts_at) == period.local_admission_date
+    ]
+    if len(episodes_on_date) != 1:
+        raise PairConfirmationNotConfirmed(
+            "The confirmed capture no longer holds exactly one episode on "
+            "the pair's local date; refusing to derive a merge authorization."
+        )
+    episode = episodes_on_date[0]
+    if episode.ends_at is None:
+        raise PairConfirmationNotConfirmed(
+            "The confirmed capture has no explicit exit; refusing to derive "
+            "a merge authorization."
+        )
+    confirmation = AdmissionSourceConfirmation(
+        patient_record=patient_record,
+        local_admission_date=period.local_admission_date,
+        captured_at=capture.captured_at,
+        failed=not capture.complete or not capture.identity_confirmed,
+        episodes=(
+            SourceEpisode(
+                source_admission_key=_PAIR_EPISODE_KEY,
+                admission_start=episode.starts_at,
+                admission_end=episode.ends_at,
+            ),
+        ),
+    )
+    return PairMergeAuthorization(
+        confirmation=confirmation,
+        fingerprint=source_confirmation_fingerprint(confirmation),
+    )
 
 
 # ---------------------------------------------------------------------------

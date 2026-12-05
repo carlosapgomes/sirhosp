@@ -10,6 +10,14 @@ mutation. The oldest primary key always wins; the newer row is marked
 registry; one append-only operation audit records the structural
 before/after state required for rollback — never patient identity.
 
+Targeted stale-pair remediation opts in explicitly
+(``resolve_stale_cases=True``): only because the resultant canonical episode
+is closed, the still-open suspicion cases of the pair are resolved as
+``exit_confirmed`` in the same merge transaction, and their structural
+before/after transitions are recorded inside the existing ``stale_cases``
+manifest entry so rollback restores them atomically or refuses on drift.
+Default callers keep the previous behavior: cases stay attached and frozen.
+
 Runtime wiring (review UI, backfill cohorts) arrives in later slices;
 nothing here calls the production source.
 """
@@ -26,11 +34,14 @@ from datetime import timezone as dt_timezone
 from typing import Optional
 
 from django.db import transaction
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from apps.patients.models import (
     Admission,
     AdmissionMergeOperation,
     AdmissionSourceAlias,
+    StaleAdmissionCase,
 )
 from apps.patients.reconciliation import current_backfill_payload
 from apps.patients.services import ensure_admission_alias
@@ -59,6 +70,21 @@ _BACKFILL_MANIFEST_KEY = "backfill"
 """Provenance key recorded inside ``relation_manifest`` for backfill items
 (RPSA-S9): ``{"batch_uuid": ..., "item_order": N}``. It is written only on
 newly created operations and is not an Admission relation."""
+
+STALE_CASE_TRANSITIONS_KEY = "case_transitions"
+"""Optional versioned section of the existing ``stale_cases`` manifest entry
+(RPSD D5/D6). It records every suspicion case of the pair with its ownership
+and post-operation state, plus the pre-operation state of the ones this merge
+resolved, so the rollback can restore them or refuse on drift. Payloads
+without it keep the legacy (case-free) rollback contract."""
+
+STALE_CASE_TRANSITIONS_VERSION = 2
+"""Version of the ``case_transitions`` payload written by this module.
+
+Version 2 records ownership and post-merge state for every case of the pair;
+version 1 recorded only their identifiers, which cannot prove ownership, so
+the rollback refuses that payload instead of guessing the boundary.
+"""
 
 
 # The patient record number (``source_patient_reference``) is deliberately
@@ -94,6 +120,15 @@ class AdmissionMergeStateError(AdmissionMergeError):
 
 class MergeRollbackBlocked(AdmissionMergeError):
     """Post-merge state diverged from the recorded operation boundary."""
+
+
+class StaleCaseResolutionRefused(AdmissionMergeError):
+    """The opt-in case resolution cannot proceed in the pair's current state.
+
+    Raised before any mutation when the resultant canonical episode would not
+    be closed: completing the pair's suspicion cases on an open episode would
+    fabricate an exit, so the whole merge is refused atomically.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +410,10 @@ _ALREADY_MERGED_MESSAGE = (
 _DIFFERENT_PATIENT_MESSAGE = (
     "Admissions belong to different patients; refusing to merge."
 )
+_STALE_CASE_RESOLUTION_REFUSED_MESSAGE = (
+    "The resultant canonical episode is not closed; refusing the opt-in "
+    "suspicion-case resolution before any mutation."
+)
 
 
 
@@ -405,8 +444,6 @@ def _field_snapshot(admission: Admission) -> dict:
 
 
 def _restore_fields(admission: Admission, snapshot: dict) -> None:
-    from django.utils.dateparse import parse_datetime
-
     admission.admission_date = (
         parse_datetime(snapshot["admission_date"])
         if snapshot["admission_date"] is not None
@@ -419,6 +456,67 @@ def _restore_fields(admission: Admission, snapshot: dict) -> None:
     )
     admission.ward = snapshot["ward"]
     admission.bed = snapshot["bed"]
+
+
+def _stale_case_snapshot(case: StaleAdmissionCase) -> dict:
+    """Structural resolution state of one suspicion case (no identity)."""
+    return {
+        "resolved_at": _iso(case.resolved_at),
+        "resolution_reason": str(case.resolution_reason or ""),
+        "updated_at": _iso(case.updated_at),
+    }
+
+
+def _resolve_pair_stale_cases(
+    *, canonical: Admission, merged: Admission
+) -> dict:
+    """Resolve the pair's still-open suspicion cases as ``exit_confirmed``.
+
+    Called after the resultant canonical episode is known to be closed and
+    inside the merge transaction. Cases attached to either row are resolved;
+    their FK is never changed, none is deleted, and already resolved cases
+    are recorded but not touched. The audited boundary records every case
+    attached to the pair with its ownership and post-operation state (so a
+    later new, removed, reparented or altered case blocks rollback) plus the
+    pre-operation state of each resolved one.
+    """
+    pair_ids = (canonical.pk, merged.pk)
+    attached_cases = list(
+        StaleAdmissionCase.objects.select_for_update()
+        .filter(admission_id__in=pair_ids)
+        .order_by("pk")
+    )
+    resolved_at = timezone.now()
+    resolved: list[dict] = []
+    for case in attached_cases:
+        if case.resolved_at is not None:
+            continue  # already resolved cases are recorded, never touched
+        before = _stale_case_snapshot(case)
+        case.resolved_at = resolved_at
+        case.resolution_reason = (
+            StaleAdmissionCase.ResolutionReason.EXIT_CONFIRMED
+        )
+        case.save(
+            update_fields=["resolved_at", "resolution_reason", "updated_at"]
+        )
+        resolved.append(
+            {
+                "case_id": case.pk,
+                "before": before,
+            }
+        )
+    return {
+        "version": STALE_CASE_TRANSITIONS_VERSION,
+        "cases": [
+            {
+                "case_id": case.pk,
+                "admission_id": case.admission_id,
+                "after": _stale_case_snapshot(case),
+            }
+            for case in attached_cases
+        ],
+        "resolved": resolved,
+    }
 
 
 def _lock_pair(pk_a: int, pk_b: int) -> list[Admission]:
@@ -549,6 +647,25 @@ def _move_aliases(
     }
 
 
+def _combined_discharge_date(
+    *,
+    canonical: Admission,
+    merged: Admission,
+    confirmation: AdmissionSourceConfirmation,
+) -> Optional[datetime]:
+    """Resultant canonical exit: confirmed end, else the known local values.
+
+    Empty confirmation values never replace non-empty local data, and no exit
+    is invented: the result is ``None`` while every source of an end is empty.
+    """
+    episode = confirmation.episodes[0]
+    if episode.admission_end is not None:
+        return episode.admission_end
+    if canonical.discharge_date is not None:
+        return canonical.discharge_date
+    return merged.discharge_date
+
+
 def _combine_period_and_metadata(
     *,
     canonical: Admission,
@@ -566,10 +683,11 @@ def _combine_period_and_metadata(
         canonical.admission_date = episode.admission_start
     elif canonical.admission_date is None:
         canonical.admission_date = merged.admission_date
-    if episode.admission_end is not None:
-        canonical.discharge_date = episode.admission_end
-    elif canonical.discharge_date is None:
-        canonical.discharge_date = merged.discharge_date
+    canonical.discharge_date = _combined_discharge_date(
+        canonical=canonical,
+        merged=merged,
+        confirmation=confirmation,
+    )
     canonical.ward = canonical.ward or merged.ward
     canonical.bed = canonical.bed or merged.bed
 
@@ -585,6 +703,7 @@ def merge_admissions(
     second: Admission,
     confirmation: AdmissionSourceConfirmation,
     expected_fingerprint: str,
+    resolve_stale_cases: bool = False,
 ) -> AdmissionMergeResult:
     """Merge two admissions of one episode after source confirmation.
 
@@ -599,6 +718,14 @@ def merge_admissions(
     fingerprint are re-validated under row locks, before any mutation;
     all mutations happen inside a single atomic block and any failure
     leaves both rows untouched.
+
+    ``resolve_stale_cases`` is the explicit opt-in of the targeted
+    stale-pair remediation (design D5). When set, the still-open suspicion
+    cases attached to either row are resolved as ``exit_confirmed`` in this
+    same transaction and their structural transitions join the audit. It is
+    only accepted when the resultant canonical episode is closed; otherwise
+    the merge is refused before any mutation, so no open episode ever looks
+    remediated. The default callers keep their previous behavior.
     """
     with transaction.atomic():
         rows = _lock_pair(first.pk, second.pk)
@@ -620,6 +747,17 @@ def merge_admissions(
             or merged.merged_into_id is not None
         ):
             raise AdmissionMergeStateError(_ALREADY_MERGED_MESSAGE)
+        if resolve_stale_cases and _combined_discharge_date(
+            canonical=canonical,
+            merged=merged,
+            confirmation=confirmation,
+        ) is None:
+            # D5 reading is conservative: completing the pair's cases on an
+            # open canonical episode would fabricate an exit, so the opt-in
+            # refuses atomically instead of merging without case completion.
+            raise StaleCaseResolutionRefused(
+                _STALE_CASE_RESOLUTION_REFUSED_MESSAGE
+            )
 
         registry = build_relation_registry()
         before_state = {
@@ -667,6 +805,20 @@ def merge_admissions(
         merged.merged_into = canonical
         merged.save(update_fields=["merged_into", "updated_at"])
 
+        resolved_cases = 0
+        if resolve_stale_cases:
+            transitions = _resolve_pair_stale_cases(
+                canonical=canonical, merged=merged
+            )
+            # The transition boundary belongs to the existing ``stale_cases``
+            # manifest entry (a new top-level key would break registry
+            # iteration) and exists only at audit creation time.
+            manifest["stale_cases"] = {
+                **manifest["stale_cases"],
+                STALE_CASE_TRANSITIONS_KEY: transitions,
+            }
+            resolved_cases = len(transitions["resolved"])
+
         active = current_backfill_payload()
         if active is not None:
             # RPSA-S9 batch linkage recorded at creation time only.
@@ -686,11 +838,12 @@ def merge_admissions(
 
     logger.info(
         "admission merge applied: canonical_id=%s merged_id=%s operation=%s "
-        "relations=%s",
+        "relations=%s stale_cases_resolved=%s",
         canonical.pk,
         merged.pk,
         operation.operation_uuid,
         len(manifest),
+        resolved_cases,
     )
     return AdmissionMergeResult(
         operation_uuid=operation.operation_uuid,
@@ -788,6 +941,119 @@ def _validate_rollback_preconditions(
             )
 
 
+def _stale_case_transitions(
+    operation: AdmissionMergeOperation,
+) -> Optional[dict]:
+    """The operation's recorded case-transition boundary, when it exists.
+
+    Legacy operations carry the ``stale_cases`` KEEP entry without this
+    versioned section: their rollback keeps the legacy contract (cases are
+    not inspected nor restored). A malformed section blocks the rollback
+    instead of guessing a boundary.
+    """
+    entry = operation.relation_manifest.get("stale_cases")
+    if not isinstance(entry, dict):
+        return None
+    transitions = entry.get(STALE_CASE_TRANSITIONS_KEY)
+    if transitions is None:
+        return None
+    if not isinstance(transitions, dict):
+        raise MergeRollbackBlocked(
+            "The recorded stale-case transition payload is malformed."
+        )
+    if transitions.get("version") != STALE_CASE_TRANSITIONS_VERSION:
+        raise MergeRollbackBlocked(
+            "The recorded stale-case transition payload version is not "
+            "supported by this rollback."
+        )
+    return transitions
+
+
+def _lock_pair_stale_cases(*, canonical_id: int, merged_id: int) -> None:
+    """Lock every suspicion case currently attached to either pair row."""
+    list(
+        StaleAdmissionCase.objects.select_for_update()
+        .filter(admission_id__in=(canonical_id, merged_id))
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+
+
+def _validate_stale_case_preconditions(
+    *,
+    transitions: Optional[dict],
+    canonical: Admission,
+    merged: Admission,
+) -> None:
+    """Verify the recorded case boundary before any rollback mutation.
+
+    Three separate facts are required for every case of the pair, including
+    the ones already resolved before the merge: the case still belongs to the
+    recorded admission (ownership), it still holds the recorded post-operation
+    state, and the set of cases attached to the pair is exactly the audited
+    one (a new, removed or reparented case is drift). Any mismatch raises
+    :class:`MergeRollbackBlocked`; callers run this inside the atomic block,
+    so zero partial changes are ever written.
+    """
+    if transitions is None:
+        return  # legacy payload: no case boundary was recorded
+    recorded_cases = transitions["cases"]
+    recorded_ids = {int(entry["case_id"]) for entry in recorded_cases}
+    restored_ids = {int(item["case_id"]) for item in transitions["resolved"]}
+    if not restored_ids <= recorded_ids:
+        raise MergeRollbackBlocked(
+            "The recorded case payload restores a case outside the audited "
+            "boundary; rollback refused."
+        )
+    current_ids = set(
+        StaleAdmissionCase.objects.filter(
+            admission_id__in=(canonical.pk, merged.pk)
+        ).values_list("pk", flat=True)
+    )
+    if current_ids != recorded_ids:
+        raise MergeRollbackBlocked(
+            "The set of suspicion cases attached to the pair changed after "
+            "the merge; rollback refused."
+        )
+    for recorded in recorded_cases:
+        case = StaleAdmissionCase.objects.filter(
+            pk=int(recorded["case_id"])
+        ).first()
+        if case is None or case.admission_id != int(recorded["admission_id"]):
+            raise MergeRollbackBlocked(
+                "A suspicion case of the pair no longer belongs to the "
+                "recorded admission; rollback refused."
+            )
+        if _stale_case_snapshot(case) != recorded["after"]:
+            raise MergeRollbackBlocked(
+                "A suspicion case changed after the merge; rollback "
+                "refused."
+            )
+
+
+def _restore_stale_cases(*, transitions: dict) -> int:
+    """Restore the recorded pre-merge state of the resolved cases.
+
+    ``updated_at`` is written through the queryset (``auto_now`` would
+    otherwise replace the recorded instant), so the restored row is exactly
+    the audited before-state.
+    """
+    restored = 0
+    for recorded in transitions.get("resolved", []):
+        before = recorded["before"]
+        StaleAdmissionCase.objects.filter(pk=int(recorded["case_id"])).update(
+            resolved_at=(
+                parse_datetime(before["resolved_at"])
+                if before["resolved_at"] is not None
+                else None
+            ),
+            resolution_reason=before["resolution_reason"],
+            updated_at=parse_datetime(before["updated_at"]),
+        )
+        restored += 1
+    return restored
+
+
 def rollback_admission_merge(
     *, operation: AdmissionMergeOperation
 ) -> MergeRollbackResult:
@@ -795,12 +1061,12 @@ def rollback_admission_merge(
 
     Every item post-state is validated first (transferred relations still
     point at the canonical row, ``merged_into`` unchanged, aliases
-    present, fields unchanged); any incompatible later mutation blocks
-    the whole rollback with zero partial changes. Items are reversed in
-    reverse order: ``merged_into``, aliases, relations, fields.
+    present, fields unchanged, and — when the operation recorded them — the
+    pair's suspicion cases unchanged); any incompatible later mutation
+    blocks the whole rollback with zero partial changes. Items are reversed
+    in reverse order: ``merged_into``, aliases, relations, fields, resolved
+    cases.
     """
-    from django.utils import timezone
-
     if operation.rolled_back_at is not None:
         raise MergeRollbackBlocked(
             "This merge operation has already been rolled back."
@@ -817,11 +1083,20 @@ def rollback_admission_merge(
             )
         canonical, merged = rows[0], rows[1]
         registry = build_relation_registry()
+        # Parsed before any mutation: a malformed or unsupported payload
+        # blocks the rollback with zero writes.
+        transitions = _stale_case_transitions(operation)
+        _lock_pair_stale_cases(
+            canonical_id=canonical.pk, merged_id=merged.pk
+        )
         _validate_rollback_preconditions(
             operation=operation,
             canonical=canonical,
             merged=merged,
             registry=registry,
+        )
+        _validate_stale_case_preconditions(
+            transitions=transitions, canonical=canonical, merged=merged
         )
 
         manifest = operation.relation_manifest
@@ -864,7 +1139,14 @@ def rollback_admission_merge(
         _restore_fields(canonical, operation.before_state["canonical"])
         canonical.save(update_fields=[*_MERGED_FIELD_NAMES, "updated_at"])
 
-        # 5. Single sanctioned audit state transition: the rollback mark.
+        # 5. Restore the suspicion cases this merge resolved (opt-in payload
+        #    only); the cases keep their original admission FK.
+        if transitions is not None:
+            restored_cases = _restore_stale_cases(transitions=transitions)
+            if restored_cases:
+                reverted["stale_cases"] = restored_cases
+
+        # 6. Single sanctioned audit state transition: the rollback mark.
         operation.rolled_back_at = timezone.now()
         operation.save(update_fields=["rolled_back_at"])
 

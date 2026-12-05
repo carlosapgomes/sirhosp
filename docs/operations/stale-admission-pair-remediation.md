@@ -1,22 +1,28 @@
 # Remediação de Pares Simples de Internação Duplicada — Runbook Operacional
 
-> **Status: PARCIAL — planejamento local (RSDP-S1) e conferência na fonte
-> (RSDP-S2). Aplicação continua indisponível.**
+> **Status: PARCIAL — planejamento local (RSDP-S1), conferência na fonte
+> (RSDP-S2) e operação de domínio reversível (RSDP-S3). Aplicação continua
+> indisponível.**
 >
-> Esta entrega contém dois modos read-only do comando
-> `remediate_stale_admission_pairs`:
+> Esta entrega contém:
 >
 > - planejamento local e agregado do cohort simples, sem login, escrita ou
 >   jobs (RSDP-S1);
 > - conferência na fonte por invocação explícita e limitada, que faz leitura
 >   autenticada do histórico do paciente e devolve apenas contadores
->   sanitizados, sem persistir nada (RSDP-S2).
+>   sanitizados, sem persistir nada (RSDP-S2);
+> - a operação de domínio do merge confirmado com conclusão reversível dos
+>   casos de suspeita do par (RSDP-S3), verificada apenas em banco de teste
+>   sintético e ainda sem caminho de apply liberado na CLI.
 >
-> A aplicação (`--apply`), o canário, a janela de manutenção, o backup
-> conferido e o rollback **não estão disponíveis** nesta entrega. Nenhum
+> A aplicação (`--apply`), o canário, a janela de manutenção e o backup
+> conferido **não estão disponíveis** nesta entrega. O comando de reversão
+> (`rollback_admission_reconciliation --batch UUID`) já existe e é a
+> ferramenta de rollback da operação, mas não há lote aplicado por esta
+> entrega e sua execução sobre dados reais exige autorização própria. Nenhum
 > exemplo deste documento autoriza execução sobre dados reais: leitura
-> autenticada na fonte e aplicação exigem autorizações operacionais separadas
-> e não são cobertas por esta entrega.
+> autenticada na fonte, aplicação e reversão exigem autorizações
+> operacionais separadas e não são cobertas por esta entrega.
 
 ## 1. Objetivo e escopo
 
@@ -289,7 +295,91 @@ Garantias da conferência:
 - nenhuma credencial, cookie, HTML ou dado de paciente é registrado em log,
   saída ou relatório.
 
-## 6. Verificação
+## 6. Auditoria e reversão do merge confirmado (RSDP-S3)
+
+O merge confirmado é sempre registrado em um único `AdmissionMergeOperation`,
+criado dentro da mesma transação do merge. Este slice não libera apply: ele
+entrega a operação de domínio completa e reversível que o apply de RSDP-S4
+reutilizará.
+
+### 6.1 O que a auditoria registra
+
+- o estado estrutural antes/depois das duas internações (`before_state`),
+  sem identidade de paciente;
+- o manifesto de relações do merge, com a disposição de cada relação do
+  registry (repoint ou keep);
+- a entrada existente `stale_cases` (disposição `keep-attached-to-merged-row`)
+  pode trazer a seção versionada `case_transitions`, gravada na criação do
+  audit e nunca editada depois:
+  - `version`: versão do payload de transições (atualmente `2`);
+  - `cases`: a fronteira auditada — todos os casos ligados a qualquer uma das
+    duas linhas no momento do merge, inclusive os que já estavam resolvidos
+    antes, cada um com `case_id`, `admission_id` de propriedade e o estado
+    pós-merge (`resolved_at`, `resolution_reason`, `updated_at`);
+  - `resolved`: para cada caso concluído pelo merge, `case_id` e o estado
+    anterior (`resolved_at`, `resolution_reason`, `updated_at`).
+
+A versão `1` (que registrava apenas os identificadores dos casos) não é
+aceita pelo rollback: sem propriedade e estado gravados, a fronteira não pode
+ser verificada e a reversão é recusada em vez de adivinhar o estado esperado.
+
+Não há nova chave de relação no nível superior do manifesto e não há dado de
+paciente, texto clínico, chave de origem ou prontuário no payload.
+
+### 6.2 Conclusão dos casos do par
+
+Com o opt-in da remediação, e somente quando o episódio canônico resultante
+está fechado com saída válida, os casos ainda abertos ligados a **qualquer
+uma das duas linhas** são resolvidos como `exit_confirmed` na mesma transação
+do merge. A FK do caso (`admission_id`) é preservada, nenhum caso é apagado e
+casos já resolvidos ficam intocados. Se o episódio canônico resultante não
+estiver fechado, a operação é recusada de forma atômica antes de qualquer
+mutação; nada é mesclado nem resolvido nesse caso.
+
+### 6.3 Precondições de reversão e drift
+
+Antes de reverter, o rollback trava as internações do par e os casos de
+suspeita ligados a elas, e confere:
+
+- as precondições já existentes do merge (campos, `merged_into`, relações
+  transferidas, aliases e relações mantidas);
+- a propriedade de cada caso registrado (o caso continua ligado à linha
+  registrada do par), inclusive os já resolvidos antes do merge;
+- o estado pós-operação de cada caso registrado (mesmos `resolved_at`,
+  `resolution_reason` e `updated_at` gravados em `after`), inclusive os já
+  resolvidos antes do merge;
+- o conjunto de casos ligados às duas linhas do par (nada de caso novo,
+  removido ou reparentado desde o merge).
+
+Qualquer divergência recusa a reversão **inteira**, sem reversão parcial:
+nem a internação é reaberta com o caso falsamente resolvido, nem o caso é
+restaurado com o merge ainda aplicado. Quando a reversão é aceita, casos,
+internações, aliases e relações são restaurados na mesma transação e o
+timestamp `updated_at` original de cada caso é devolvido exatamente ao valor
+registrado. Payloads antigos, sem a seção `case_transitions`, mantêm o
+comportamento legado de reversão (inclusive a regra de aliases sobreviventes).
+
+### 6.4 Comando de reversão
+
+```bash
+uv run python manage.py rollback_admission_reconciliation --batch UUID
+uv run python manage.py rollback_admission_reconciliation --operation UUID
+```
+
+- `--batch UUID` reverte o lote inteiro, em ordem inversa de aplicação, em uma
+  única transação; se qualquer item (merge ou caso) não bater com o estado
+  registrado, o lote inteiro permanece intacto, inclusive itens já revertidos
+  dentro da transação abortada.
+- `--operation UUID` reverte exatamente uma operação de merge (ou um evento de
+  conciliação).
+- A saída é agregada (`batch_uuid`, contadores e `kind`), sem identidade de
+  paciente.
+
+A reversão é destrutiva para o estado aplicado: executá-la sobre um lote real
+exige a mesma autorização operacional, janela e backup conferido citados nas
+seções anteriores. Nenhuma execução real é autorizada por este documento.
+
+## 7. Verificação
 
 Gates oficiais em container, com banco isolado e dados sintéticos:
 
@@ -313,7 +403,19 @@ Testes específicos desta entrega:
   provedor);
 - `tests/integration/test_remediate_stale_admission_pairs_command.py`
   (planejamento, conferência pelo comando real e cadeia ponta a ponta sobre
-  DOM renderizado).
+  DOM renderizado);
+- `tests/unit/test_stale_pair_merge_confirmation.py` (ponte pura entre a
+  captura confirmada de RSDP-S2 e o contrato de merge, sem Playwright);
+- `tests/integration/test_stale_pair_case_merge.py` (merge opt-in nos dois
+  sentidos do par, payload de transições sob `stale_cases`, casos já
+  resolvidos, ausência de opt-in e falha injetada com zero mutações);
+- `tests/integration/test_stale_pair_case_rollback.py` (restauração de casos e
+  internações, recusa por caso novo/removido/reparentado/alterado, payload
+  legado, comando real de rollback por lote e falha de item sem reversão
+  parcial);
+- `tests/integration/test_stale_pair_case_remediation_flow.py` (cadeia
+  confirmação de RSDP-S2 → merge real → auditoria → reversão real nos dois
+  sentidos, com conservação de vínculos e conclusão dos casos).
 
 A verificação de runtime usa o comando Django real contra banco de teste
 sintético e compara o estado estrutural antes e depois; a mesma comparação
@@ -343,11 +445,14 @@ captura expirada, o erro de fonte sanitizado, o aborto sistêmico e a contençã
 do lock. Nunca usar produção ou dados reais como verificação de
 desenvolvimento, nem gravar dados de pacientes em logs, traces ou relatórios.
 
-## 7. Limites e autorizações pendentes
+## 8. Limites e autorizações pendentes
 
-Aplicação, canário, janela de manutenção, backup verificado e rollback **não
-fazem parte desta entrega**. A existência do modo de conferência também não
-autoriza consultar pares reais: executar `--confirm-source` sobre dados de
-produção exige autorização operacional própria, com escopo e janela
-registrados. Publicar a ferramenta não autoriza alterar nenhum par, e a
-conferência nunca deve ser apresentada como aprovação de merge.
+Aplicação, canário, janela de manutenção e backup verificado **não fazem
+parte desta entrega**. A operação de domínio reversível de RSDP-S3 foi
+verificada apenas em banco de teste sintético; o comando de reversão existe,
+mas não há lote aplicado por esta operação. A existência do modo de
+conferência também não autoriza consultar pares reais: executar
+`--confirm-source` sobre dados de produção exige autorização operacional
+própria, com escopo e janela registrados. Publicar a ferramenta não autoriza
+alterar nenhum par, e a conferência nunca deve ser apresentada como aprovação
+de merge.
