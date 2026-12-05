@@ -45,6 +45,7 @@ from datetime import date, datetime
 from typing import Optional, Union
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.deaths.models import DeathRecord
@@ -108,6 +109,15 @@ FIRST_APPLY_CAP = 50
 LATER_APPLY_CAP = 100
 """Later batches may rise to 100 only after at least one recorded batch."""
 
+STALE_PAIR_BACKFILL_OPERATION = "stale-admission-pair-remediation"
+"""Fixed provenance operation identifier of the targeted stale-pair apply.
+
+RSDP-S4 records it inside the existing ``backfill`` provenance sub-payload
+of every merge audit it creates. Those batches belong to a different
+operation with its own five/twenty cap: they must never count as historical
+backfill batches nor raise :func:`current_apply_cap`.
+"""
+
 REVIEW_MULTIPLE_EPISODES = "multiple_episodes"
 REVIEW_PAIR_SHAPE = "pair_shape"
 REVIEW_STALE_CONFIRMATION = "stale_confirmation"
@@ -155,17 +165,37 @@ class BackfillRollbackConflict(BackfillRollbackError):
 # ---------------------------------------------------------------------------
 
 
+def _historical_backfill_payload(prefix: str) -> Q:
+    """Rows whose provenance payload lacks the stale-pair operation marker.
+
+    Historical payloads (``backfill.batch_uuid``/``item_order`` only) keep
+their previous interpretation: a missing ``operation`` key still counts.
+    """
+    return Q(**{f"{prefix}__operation__isnull": True}) | ~Q(
+        **{f"{prefix}__operation": STALE_PAIR_BACKFILL_OPERATION}
+    )
+
+
 def count_prior_backfill_batches() -> int:
-    """Count distinct backfill batch UUIDs in the append-only payloads."""
+    """Count distinct historical backfill batch UUIDs in the audit payloads.
+
+    Batches recorded by the targeted stale-pair remediation carry a fixed
+    operation marker inside the same provenance sub-payload; they are a
+    separate operation and never raise the general backfill cap (design D2).
+    """
     reconciliation_batches = set(
         ReconciliationEvent.objects.filter(
             details_json__backfill__batch_uuid__isnull=False,
-        ).values_list("details_json__backfill__batch_uuid", flat=True)
+        )
+        .filter(_historical_backfill_payload("details_json__backfill"))
+        .values_list("details_json__backfill__batch_uuid", flat=True)
     )
     merge_batches = set(
         AdmissionMergeOperation.objects.filter(
             relation_manifest__backfill__batch_uuid__isnull=False,
-        ).values_list("relation_manifest__backfill__batch_uuid", flat=True)
+        )
+        .filter(_historical_backfill_payload("relation_manifest__backfill"))
+        .values_list("relation_manifest__backfill__batch_uuid", flat=True)
     )
     return len(reconciliation_batches | merge_batches)
 

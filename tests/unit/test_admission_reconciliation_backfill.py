@@ -515,6 +515,80 @@ class TestCanaryCaps:
         )
         assert current_apply_cap() == 100
 
+    def test_stale_pair_remediation_batches_do_not_raise_the_general_cap(self):
+        """RSDP-S4 provenance must not unlock the historical backfill cap."""
+        from apps.patients.backfill import (
+            count_prior_backfill_batches,
+            current_apply_cap,
+        )
+
+        AdmissionMergeOperation.objects.create(
+            canonical_admission_id=1,
+            merged_admission_id=2,
+            patient_id=1,
+            source_fingerprint="f" * 64,
+            confirmed_local_date=date(2026, 5, 1),
+            relation_manifest={
+                "backfill": {
+                    "batch_uuid": "44444444-4444-4444-4444-444444444444",
+                    "item_order": 1,
+                    "operation": "stale-admission-pair-remediation",
+                    "label": "canario",
+                    "backup_ref": "bkp-canario",
+                }
+            },
+        )
+        ReconciliationEvent.objects.create(
+            source_kind="discharge_record",
+            source_id=1,
+            status=RECONCILIATION_STATUS_PENDING,
+            details_json={
+                "backfill": {
+                    "batch_uuid": "55555555-5555-5555-5555-555555555555",
+                    "item_order": 1,
+                    "operation": "stale-admission-pair-remediation",
+                }
+            },
+        )
+        assert count_prior_backfill_batches() == 0
+        assert current_apply_cap() == 50
+
+    def test_historical_batch_still_counts_next_to_stale_pair_batches(self):
+        from apps.patients.backfill import (
+            count_prior_backfill_batches,
+            current_apply_cap,
+        )
+
+        AdmissionMergeOperation.objects.create(
+            canonical_admission_id=1,
+            merged_admission_id=2,
+            patient_id=1,
+            source_fingerprint="f" * 64,
+            confirmed_local_date=date(2026, 5, 1),
+            relation_manifest={
+                "backfill": {
+                    "batch_uuid": "66666666-6666-6666-6666-666666666666",
+                    "item_order": 1,
+                }
+            },
+        )
+        AdmissionMergeOperation.objects.create(
+            canonical_admission_id=3,
+            merged_admission_id=4,
+            patient_id=2,
+            source_fingerprint="f" * 64,
+            confirmed_local_date=date(2026, 5, 1),
+            relation_manifest={
+                "backfill": {
+                    "batch_uuid": "77777777-7777-7777-7777-777777777777",
+                    "item_order": 1,
+                    "operation": "stale-admission-pair-remediation",
+                }
+            },
+        )
+        assert count_prior_backfill_batches() == 1
+        assert current_apply_cap() == 100
+
     def test_later_apply_rejects_limit_above_100(self):
         ReconciliationEvent.objects.create(
             source_kind="discharge_record",

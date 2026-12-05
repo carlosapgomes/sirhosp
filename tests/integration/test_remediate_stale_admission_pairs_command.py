@@ -301,25 +301,30 @@ class TestLocalPlanning:
 
 
 # ---------------------------------------------------------------------------
-# Apply stays unavailable before any effect (S3/S4 are not part of this delivery)
+# Invalid modes are refused before any effect
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.django_db
-class TestUnavailableModes:
-    @pytest.mark.parametrize(
-        "args",
-        [
-            ("--apply", "--limit", "5", "--label", "x", "--backup-ref", "b"),
-        ],
-    )
-    def test_apply_mode_fails_before_effects(self, args) -> None:
+class TestRefusedModesBeforeEffects:
+    def test_apply_without_the_maintenance_attestation_fails_before_effects(
+        self,
+    ) -> None:
         _make_pair("CMD-9")
         before = _snapshot()
 
-        with pytest.raises(CommandError):
-            _run(*args)
+        with pytest.raises(CommandError) as excinfo:
+            _run(
+                "--apply",
+                "--limit",
+                "5",
+                "--label",
+                "x",
+                "--backup-ref",
+                "b",
+            )
 
+        assert "--maintenance-confirmed" in str(excinfo.value)
         assert _snapshot() == before
 
     @pytest.mark.parametrize("limit", ["0", "-1", "abc"])
