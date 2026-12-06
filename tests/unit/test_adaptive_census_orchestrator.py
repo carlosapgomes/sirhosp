@@ -2256,3 +2256,181 @@ class TestRunSingleCycleIncompleteExtraction:
 
         # A rejected cycle enqueues no census batch.
         assert CensusExecutionBatch.objects.count() == 0
+
+
+# ===========================================================================
+# Slice UDG-S2: Stop responsiveness between stages and interruptible sleep
+# ===========================================================================
+
+
+class TestRunLoopStopResponsiveness:
+    """UDG-S2: run_loop honors stop_requested between stages and interrupts sleep."""
+
+    def test_stop_requested_after_hourly_skips_census_cycle(self):
+        from apps.census.orchestration import run_loop
+
+        stop_flag = False
+        called_commands: list[tuple] = []
+
+        def fake_call_command(*args, **kwargs):
+            nonlocal stop_flag
+            called_commands.append(args)
+            if args == ("run_exit_reconciliation_runtime", "--mode", "hourly"):
+                stop_flag = True
+
+        with (
+            mock.patch(
+                "apps.census.orchestration.recover_stale_ingestion_runs",
+                return_value=mock.MagicMock(
+                    aborted=False,
+                    marked_failed_run_ids=[],
+                    closed_batch_ids=[],
+                ),
+            ),
+            mock.patch(
+                "apps.census.orchestration.compute_orchestrator_state",
+                return_value=OrchestratorDecision(eligible=True, blocked_reason=""),
+            ),
+            mock.patch(
+                "apps.census.orchestration.call_command",
+                side_effect=fake_call_command,
+            ),
+            mock.patch("apps.census.orchestration.run_single_cycle") as mock_cycle,
+            mock.patch("apps.census.orchestration.close_old_connections"),
+        ):
+            run_loop(
+                sleep_seconds=10,
+                sleep_fn=mock.MagicMock(),
+                should_stop=lambda: stop_flag,
+                stop_requested=lambda: stop_flag,
+                now_fn=lambda: _FIXED_BAHIA_AFTERNOON,
+            )
+
+        assert ("run_exit_reconciliation_runtime", "--mode", "hourly") in called_commands
+        mock_cycle.assert_not_called()
+
+    def test_stop_requested_after_d1_skips_hourly_and_census_cycle(self):
+        from apps.census.orchestration import run_loop
+
+        stop_flag = False
+        called_commands: list[tuple] = []
+        quiet_now = datetime(2026, 9, 6, 3, 15, tzinfo=ZoneInfo("America/Bahia"))
+
+        def fake_call_command(*args, **kwargs):
+            nonlocal stop_flag
+            called_commands.append(args)
+            if args == ("run_exit_reconciliation_runtime", "--mode", "d1"):
+                stop_flag = True
+
+        with (
+            mock.patch(
+                "apps.census.orchestration.recover_stale_ingestion_runs",
+                return_value=mock.MagicMock(
+                    aborted=False,
+                    marked_failed_run_ids=[],
+                    closed_batch_ids=[],
+                ),
+            ),
+            mock.patch(
+                "apps.census.orchestration.compute_orchestrator_state",
+                return_value=OrchestratorDecision(eligible=True, blocked_reason=""),
+            ),
+            mock.patch(
+                "apps.census.orchestration.call_command",
+                side_effect=fake_call_command,
+            ),
+            mock.patch("apps.census.orchestration.run_single_cycle") as mock_cycle,
+            mock.patch("apps.census.orchestration.close_old_connections"),
+        ):
+            run_loop(
+                sleep_seconds=10,
+                sleep_fn=mock.MagicMock(),
+                should_stop=lambda: stop_flag,
+                stop_requested=lambda: stop_flag,
+                now_fn=lambda: quiet_now,
+            )
+
+        assert called_commands == [("run_exit_reconciliation_runtime", "--mode", "d1")]
+        mock_cycle.assert_not_called()
+
+    def test_stop_requested_during_failed_cycle_skips_failure_backoff_sleep(self):
+        from apps.census.orchestration import run_loop
+
+        stop_flag = False
+
+        def failing_cycle(**kwargs):
+            nonlocal stop_flag
+            stop_flag = True
+            return {
+                "cycle_executed": True,
+                "outcome": "extraction_failed",
+                "error": "RuntimeError: source down",
+                "message": "Census extraction failed.",
+            }
+
+        mock_sleep = mock.MagicMock()
+
+        with (
+            mock.patch(
+                "apps.census.orchestration.recover_stale_ingestion_runs",
+                return_value=mock.MagicMock(
+                    aborted=False,
+                    marked_failed_run_ids=[],
+                    closed_batch_ids=[],
+                ),
+            ),
+            mock.patch(
+                "apps.census.orchestration.compute_orchestrator_state",
+                return_value=OrchestratorDecision(eligible=True, blocked_reason=""),
+            ),
+            mock.patch("apps.census.orchestration.call_command"),
+            mock.patch(
+                "apps.census.orchestration.run_single_cycle",
+                side_effect=failing_cycle,
+            ) as mock_cycle,
+            mock.patch("apps.census.orchestration.close_old_connections"),
+        ):
+            run_loop(
+                sleep_seconds=10,
+                failure_backoff_minutes=30,
+                sleep_fn=mock_sleep,
+                should_stop=lambda: stop_flag,
+                stop_requested=lambda: stop_flag,
+                now_fn=lambda: _FIXED_BAHIA_AFTERNOON,
+            )
+
+        mock_cycle.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    def test_command_handle_loop_sleep_wakes_immediately_on_sigterm(self):
+        import signal
+        import threading
+        import time
+
+        import apps.census.management.commands.run_adaptive_census_cycles as cmd_module
+
+        def fake_run_loop(*, sleep_fn, should_stop, stop_requested=None, **kwargs):
+            assert stop_requested is not None
+            assert callable(stop_requested)
+            started = time.monotonic()
+            timer = threading.Timer(
+                0.05,
+                lambda: cmd_module._signal_handler(signal.SIGTERM, None),
+            )
+            timer.start()
+            try:
+                sleep_fn(30)
+            finally:
+                timer.join(timeout=1.0)
+            elapsed = time.monotonic() - started
+            assert elapsed < 0.5
+            assert should_stop() is True
+            assert stop_requested() is True
+
+        with mock.patch.object(cmd_module, "run_loop", side_effect=fake_run_loop):
+            out = io.StringIO()
+            call_command(
+                "run_adaptive_census_cycles",
+                "--loop",
+                stdout=out,
+            )

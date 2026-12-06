@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import signal
+import threading
 
 from django.core.management.base import BaseCommand, CommandError
 
@@ -28,18 +29,20 @@ from apps.census.orchestration import (
     run_single_cycle,
 )
 
-# Module-level flag for graceful shutdown
+# Module-level flag and event for graceful, interruptible shutdown
 _should_stop = False
+_stop_event = threading.Event()
 
 
 def _signal_handler(signum, frame):
-    """Set the stop flag and log shutdown intent."""
+    """Set the stop flag/event and log shutdown intent."""
     global _should_stop
-    if not _should_stop:
+    if not _stop_event.is_set():
         logging.getLogger(__name__).info(
             "Received signal %d, shutting down gracefully...", signum
         )
     _should_stop = True
+    _stop_event.set()
 
 
 class Command(BaseCommand):
@@ -225,6 +228,7 @@ class Command(BaseCommand):
         """
         global _should_stop
         _should_stop = False
+        _stop_event.clear()
 
         # Register signal handlers
         signal.signal(signal.SIGTERM, _signal_handler)
@@ -242,13 +246,18 @@ class Command(BaseCommand):
             )
         )
 
+        def _interruptible_sleep(seconds: int | float) -> None:
+            _stop_event.wait(timeout=seconds)
+
         run_loop(
             sleep_seconds=sleep_seconds,
             min_interval_minutes=min_interval,
             failure_backoff_minutes=failure_backoff,
             stale_running_minutes=stale_running,
             enable_stale_recovery=enable_stale_recovery,
-            should_stop=lambda: _should_stop,
+            sleep_fn=_interruptible_sleep,
+            should_stop=_stop_event.is_set,
+            stop_requested=_stop_event.is_set,
         )
 
         self.stdout.write(

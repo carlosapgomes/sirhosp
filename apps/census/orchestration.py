@@ -536,6 +536,7 @@ def run_loop(
     enable_stale_recovery: bool = True,
     sleep_fn: Callable[[int | float], None] | None = None,
     should_stop: Callable[[], bool] = lambda: False,
+    stop_requested: Callable[[], bool] | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> None:
     """Run the adaptive census orchestrator in continuous loop mode.
@@ -602,6 +603,9 @@ def run_loop(
 
     _sleep: Callable[[int | float], None] = sleep_fn or time_module.sleep
 
+    def _is_stop_requested() -> bool:
+        return stop_requested is not None and stop_requested()
+
     # Quiet-window D-1 exit-recovery state (ADR-0010): an in-memory flag
     # records the last local Bahia date for which an attempt was made so
     # there is at most one attempt per date in this process run.
@@ -633,6 +637,8 @@ def run_loop(
                     recovery_result.abort_reason,
                     sleep_seconds,
                 )
+                if _is_stop_requested():
+                    break
                 _sleep(sleep_seconds)
                 continue
             if recovery_result.marked_failed_run_ids:
@@ -724,6 +730,9 @@ def run_loop(
             )
             drained = _drain_is_safe(decision)
 
+            if _is_stop_requested():
+                break
+
         # 4.0.2 Post-05:00 restart recovery (OASF-S2, design D1). A process
         # that lost its in-memory pending to a restart uses the durable
         # absence of a ready revision as the marker of a missed D-1
@@ -768,6 +777,8 @@ def run_loop(
                 decision.blocked_reason,
                 sleep_seconds,
             )
+            if _is_stop_requested():
+                break
             _sleep(sleep_seconds)
             continue
 
@@ -812,6 +823,9 @@ def run_loop(
                 _hourly_elapsed,
             )
 
+        if _is_stop_requested():
+            break
+
         # 5. Eligible — run one cycle
         logger.info("System eligible, running single cycle.")
         result = run_single_cycle(
@@ -831,6 +845,8 @@ def run_loop(
                 message,
                 error,
             )
+            if _is_stop_requested():
+                break
             backoff_seconds = failure_backoff_minutes * 60
             logger.info(
                 "Backoff %dmin before retry.",
@@ -842,6 +858,8 @@ def run_loop(
                 "Lock held by another instance (sleep %ds).",
                 sleep_seconds,
             )
+            if _is_stop_requested():
+                break
             _sleep(sleep_seconds)
         elif outcome == "blocked":
             # Race condition: state changed between check and cycle
@@ -850,6 +868,8 @@ def run_loop(
                 result.get("blocked_reason", ""),
                 sleep_seconds,
             )
+            if _is_stop_requested():
+                break
             _sleep(sleep_seconds)
         elif outcome == "success":
             run_id = result.get("extraction_run_id")
@@ -864,6 +884,8 @@ def run_loop(
                 outcome,
                 result.get("message", ""),
             )
+            if _is_stop_requested():
+                break
             backoff_seconds = failure_backoff_minutes * 60
             _sleep(backoff_seconds)
 
