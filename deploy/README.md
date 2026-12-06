@@ -206,13 +206,27 @@ A disciplina é mecânica, de propósito (lição virou enforcement, não memór
    `[03:00, 17:30)` America/Bahia (pior caso de 2,5 h encosta em 20:00) e
    confirma que há produtores a pausar e db healthy. `--force` declara que o
    operador assume retomar os produtores antes da próxima fronteira.
-2. **Retomada sobrevivente à sessão** — a retomada pertence ao systemd, não
+2. **Parada graciosa do orquestrador e rede de segurança de drenagem** —
+   pare o serviço com timeout explícito compatível com o `stop_grace_period: 30m`:
+   `docker compose --env-file .env -f compose.hospital.yml stop -t 1800 census_orchestrator`.
+   Aguarde a drenagem (`0 0`: zero runs `queued`/`running` e zero lote
+   `running`). Se a drenagem persistir bloqueada por um run `running` sem
+   heartbeat após o grace period, execute
+   `recover_stale_ingestion_runs --dry-run` (observando o limite padrão de
+   120 min para `census_extraction` antes que o run se torne candidato);
+   aplique `--apply` com os limites padrão somente quando os candidatos forem
+   exatamente o(s) run(s) órfão(s) da pausa, pare para decisão humana se houver
+   qualquer outro candidato e registre o run recuperado no evidence pack da
+   release. Motivação registrada: no upgrade `rc.52` (06/12/2026), o `stop`
+   padrão de 10 s matou o ciclo em voo (run órfão `3765376`), estendendo a
+   pausa para 2 h até a recuperação manual.
+3. **Retomada sobrevivente à sessão** — a retomada pertence ao systemd, não
    à sessão que executou o upgrade: `systemctl start
 sirhosp-resume-producers.service` (idempotente, re-executável). A unidade
    sobe o `census_orchestrator`, ativa a cadência horária e executa o gate;
    se algo não subir, ela termina `failed` no systemd — visível em
    `systemctl status`, em vez de um upgrade silenciosamente incompleto.
-3. **Gate final obrigatório** — todo runbook de upgrade termina com
+4. **Gate final obrigatório** — todo runbook de upgrade termina com
    `deploy/verify-producers.sh` (somente leitura): reprova o upgrade se o
    orchestrator não estiver executando ou o timer não estiver ativo. Upgrade
    sem gate verde não está concluído.
@@ -499,6 +513,13 @@ para Chromium e limites de log. Isso:
 - permite monitorar e dimensionar o custo real do orquestrador separadamente do
   worker e do web;
 - evita que picos de `ENOSPC` no orquestrador afetem usuários do portal.
+
+O serviço `census_orchestrator` declara `stop_grace_period: 30m` (e a unit
+`sirhosp-census-orchestrator.service` usa `TimeoutStopSec=1860`) para que um
+`SIGTERM` durante um ciclo em voo deixe a extração e o processamento da foto
+terminarem em vez de serem mortos com `SIGKILL` após o padrão de 10 s (o que
+deixaria o `IngestionRun` órfão em `running`). Quando ocioso ou em backoff de
+falha, o loop interrompe a espera e sai imediatamente.
 
 > **Aviso:** não execute o loop contínuo do orquestrador simultaneamente via
 > `exec -T web` **e** pelo serviço dedicado `census_orchestrator`. Os dois

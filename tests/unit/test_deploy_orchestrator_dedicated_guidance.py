@@ -177,3 +177,20 @@ def test_deploy_documents_orchestrator_rollback(deploy_readme: str) -> None:
     lowered = deploy_readme.lower()
     assert "rollback" in lowered or "reverter" in lowered or "desabilitar" in lowered
     assert "census_orchestrator" in lowered or "orquestrador" in lowered.lower()
+
+
+def test_deploy_documents_orchestrator_stop_grace_period(deploy_readme: str) -> None:
+    """UDG-S1: Section 5 must document stop_grace_period (30m) and why SIGTERM needs it."""
+    section_5_start = deploy_readme.find("## 5. Orquestrador adaptativo de censo")
+    assert section_5_start >= 0
+    next_section = deploy_readme.find("\n## ", section_5_start + 1)
+    section_5 = (
+        deploy_readme[section_5_start:next_section]
+        if next_section >= 0
+        else deploy_readme[section_5_start:]
+    )
+    lowered = section_5.lower()
+    assert "stop_grace_period" in lowered
+    assert "30m" in lowered or "30 min" in lowered
+    assert "sigterm" in lowered
+    assert "sigkill" in lowered or "10 s" in lowered or "10s" in lowered
