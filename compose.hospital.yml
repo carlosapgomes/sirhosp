@@ -147,6 +147,7 @@ services:
 
   census_orchestrator:
     <<: *playwright-service
+    stop_grace_period: 30m
     environment:
       <<: *app-environment
       # Fail-closed boundary: an absent value leaves the statistics runtime

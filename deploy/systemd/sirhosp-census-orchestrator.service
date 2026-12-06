@@ -23,8 +23,9 @@ ExecStop=docker compose -f compose.yml -f compose.prod.yml --profile orchestrato
 Restart=on-failure
 RestartSec=10
 
-# Graceful shutdown: SIGTERM is caught by the command's signal handler
-TimeoutStopSec=30
+# Graceful shutdown: SIGTERM lets the in-flight census cycle finish
+# (Compose stop_grace_period is 30m = 1800s; systemd must wait longer).
+TimeoutStopSec=1860
 
 # Logs go to journal (accessible via journalctl -u sirhosp-census-orchestrator)
 StandardOutput=journal

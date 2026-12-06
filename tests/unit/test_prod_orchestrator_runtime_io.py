@@ -258,3 +258,34 @@ def test_systemd_unit_uses_orchestrator_profile(systemd_text: str) -> None:
 def test_systemd_unit_has_restart_on_failure(systemd_text: str) -> None:
     """Systemd unit must restart on failure for resilience."""
     assert "Restart=on-failure" in systemd_text
+
+
+def _parse_duration_seconds(raw: str) -> int:
+    value = raw.strip().strip('"').strip("'")
+    match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", value)
+    if match and any(match.groups()):
+        hours = int(match.group(1) or 0)
+        minutes = int(match.group(2) or 0)
+        seconds = int(match.group(3) or 0)
+        return hours * 3600 + minutes * 60 + seconds
+    if value.isdigit():
+        return int(value)
+    raise AssertionError(f"Unsupported Compose duration format: {raw!r}")
+
+
+def test_orchestrator_declares_stop_grace_period(orchestrator_block: str) -> None:
+    """UDG-S1: compose.prod.yml census_orchestrator must declare stop_grace_period >= 30m."""
+    match = re.search(
+        r"^\s*stop_grace_period:\s*(.+?)\s*$",
+        orchestrator_block,
+        re.MULTILINE,
+    )
+    assert match, "census_orchestrator in compose.prod.yml must declare stop_grace_period"
+    assert _parse_duration_seconds(match.group(1)) >= 1800
+
+
+def test_systemd_unit_timeout_stop_covers_orchestrator_grace(systemd_text: str) -> None:
+    """UDG-S1: TimeoutStopSec must exceed the 30m Compose stop_grace_period."""
+    match = re.search(r"^TimeoutStopSec=(\d+)\s*$", systemd_text, re.MULTILINE)
+    assert match, "sirhosp-census-orchestrator.service must declare numeric TimeoutStopSec"
+    assert int(match.group(1)) >= 1860

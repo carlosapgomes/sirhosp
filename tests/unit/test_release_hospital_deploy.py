@@ -400,3 +400,29 @@ def test_hospital_compose_normal_up_never_resolves_recovery_service() -> None:
         "summary_worker",
     ]
     assert "historical_recovery" not in default_topology
+
+
+def _parse_duration_seconds(raw: str) -> int:
+    value = raw.strip().strip('"').strip("'")
+    match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", value)
+    if match and any(match.groups()):
+        hours = int(match.group(1) or 0)
+        minutes = int(match.group(2) or 0)
+        seconds = int(match.group(3) or 0)
+        return hours * 3600 + minutes * 60 + seconds
+    if value.isdigit():
+        return int(value)
+    raise AssertionError(f"Unsupported Compose duration format: {raw!r}")
+
+
+def test_hospital_compose_orchestrator_declares_stop_grace_period() -> None:
+    """UDG-S1: census_orchestrator must declare stop_grace_period >= 30m."""
+    compose = _compose_text()
+    orchestrator = _service_block(compose, "census_orchestrator")
+    match = re.search(
+        r"^\s*stop_grace_period:\s*(.+?)\s*$",
+        orchestrator,
+        re.MULTILINE,
+    )
+    assert match, "census_orchestrator must declare stop_grace_period"
+    assert _parse_duration_seconds(match.group(1)) >= 1800

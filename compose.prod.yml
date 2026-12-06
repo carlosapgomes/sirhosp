@@ -234,6 +234,7 @@ services:
     # Necessário para reaper de processos filhos (Playwright/Chromium)
     # e evitar acúmulo de processos defunct.
     init: true
+    stop_grace_period: 30m
     environment:
       - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY is required in production}
       - DJANGO_DEBUG=${DJANGO_DEBUG:-false}
