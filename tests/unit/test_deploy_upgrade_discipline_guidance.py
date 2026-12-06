@@ -9,6 +9,7 @@ candidates, evidence-pack recording, and the rc.52 lesson reference.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -62,4 +63,8 @@ def test_upgrade_discipline_references_rc52_lesson(
     upgrade_discipline_section: str,
 ) -> None:
     assert "rc.52" in upgrade_discipline_section
-    assert "3765376" in upgrade_discipline_section
+    assert "2026-12-05_v0.1.0-rc.52.md" in upgrade_discipline_section
+    # Mirrors the runbook canary (integration): the canonical deploy runbook
+    # carries no long numeric identifiers; the orphan run id lives in the
+    # release evidence pack only.
+    assert re.search(r"\b\d{7,}\b", upgrade_discipline_section) is None

@@ -218,8 +218,10 @@ A disciplina é mecânica, de propósito (lição virou enforcement, não memór
    exatamente o(s) run(s) órfão(s) da pausa, pare para decisão humana se houver
    qualquer outro candidato e registre o run recuperado no evidence pack da
    release. Motivação registrada: no upgrade `rc.52` (06/12/2026), o `stop`
-   padrão de 10 s matou o ciclo em voo (run órfão `3765376`), estendendo a
-   pausa para 2 h até a recuperação manual.
+   padrão de 10 s matou o ciclo de censo em voo, que ficou órfão em
+   `running` (identificador e cronologia no evidence pack dessa release,
+   `docs/releases/2026-12-05_v0.1.0-rc.52.md`), estendendo a pausa para 2 h
+   até a recuperação manual.
 3. **Retomada sobrevivente à sessão** — a retomada pertence ao systemd, não
    à sessão que executou o upgrade: `systemctl start
 sirhosp-resume-producers.service` (idempotente, re-executável). A unidade
