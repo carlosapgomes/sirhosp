@@ -24,39 +24,95 @@
   </a>
 </div>
 
-<!-- Período -->
+<!-- Período e agrupamento -->
 <div class="card border-0 shadow-sm mb-4">
   <div class="card-body">
-    <div class="row g-3 align-items-end">
-      <div class="col-12 col-md-8">
-        <p class="text-muted small mb-1">Período analisado — mês civil completo anterior</p>
-        <p class="h6 fw-bold mb-1">
-          {{ indicators.period.start|date:"d/m/Y" }} a {{ indicators.period.end|date:"d/m/Y" }}
-        </p>
-        <p class="small text-muted mb-0">
-          Denominador temporal: {{ indicators.period_days|floatformat:0 }} dias civis do período,
-          no fuso America/Bahia.
-        </p>
+    <form method="get" id="period-filter" class="row g-3 align-items-end">
+      <div class="col-12 col-md-3">
+        <label for="id_periodo" class="form-label small text-muted mb-1">Período analisado</label>
+        <select name="periodo" id="id_periodo" class="form-select form-select-sm">
+          {% for value, label in preset_options %}
+          <option value="{{ value }}"{% if value == selected_preset %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
       </div>
-      <div class="col-12 col-md-4 text-md-end">
-        <p class="small text-muted mb-0">
-          Dados consultados em {{ as_of_local|date:"d/m/Y H:i" }} (America/Bahia).
-        </p>
+      <div class="col-6 col-md-2">
+        <label for="id_data_inicio" class="form-label small text-muted mb-1">Data inicial</label>
+        <input type="date" name="data_inicio" id="id_data_inicio"
+               value="{{ form_values.data_inicio }}" class="form-control form-control-sm">
       </div>
+      <div class="col-6 col-md-2">
+        <label for="id_data_fim" class="form-label small text-muted mb-1">Data final</label>
+        <input type="date" name="data_fim" id="id_data_fim"
+               value="{{ form_values.data_fim }}" class="form-control form-control-sm">
+      </div>
+      <div class="col-12 col-md-3">
+        <label for="id_agrupamento" class="form-label small text-muted mb-1">Agrupamento da tendência</label>
+        <select name="agrupamento" id="id_agrupamento" class="form-select form-select-sm">
+          {% for value, label in grouping_options %}
+          <option value="{{ value }}"{% if value == selected_grouping %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-12 col-md-2 d-flex gap-2">
+        <button type="submit" id="period-filter-submit" class="btn btn-sm btn-primary">Aplicar</button>
+      </div>
+      {% if selected_row and not selected_row.is_hospital %}
+      <input type="hidden" name="setor" value="{{ selected_row.selector_value }}">
+      {% endif %}
+    </form>
+    <p class="small text-muted mb-0 mt-2">
+      Datas do intervalo personalizado são inclusivas, não podem estar no futuro e o intervalo
+      completo não pode exceder 366 dias corridos. As semanas começam na segunda-feira.
+    </p>
+
+    {% if selection %}
+    <div class="mt-3" data-testid="period-effective">
+      <p class="h6 fw-bold mb-1">
+        {{ selection.period.start|date:"d/m/Y" }} a {{ selection.period.end|date:"d/m/Y" }}
+        {% if selection.is_partial %}
+        <span class="badge bg-warning text-dark">parcial até {{ as_of_local|date:"d/m/Y H:i" }}</span>
+        {% endif %}
+      </p>
+      <p class="small text-muted mb-0">
+        {{ selection.preset_label }} · {{ selection.grouping_label }} ·
+        {% if selection.is_partial %}
+        denominador temporal (T) = {{ indicators.period_days|floatformat:2 }} dias de 24 h decorridos
+        desde o início local até {{ as_of_local|date:"d/m/Y H:i" }} (America/Bahia)
+        {% else %}
+        denominador temporal (T) = {{ indicators.period_days|floatformat:0 }} dias civis inclusivos
+        {% endif %}
+        · dados consultados em {{ as_of_local|date:"d/m/Y H:i" }} (America/Bahia).
+      </p>
     </div>
+    {% else %}
+    <p class="small text-muted mb-0 mt-2">
+      Dados consultados em {{ as_of_local|date:"d/m/Y H:i" }} (America/Bahia).
+    </p>
+    {% endif %}
   </div>
 </div>
+
+{% if period_error %}
+<div class="alert alert-danger" role="alert" data-testid="period-error">
+  <p class="fw-semibold mb-1">Período inválido.</p>
+  <p class="small mb-2">{{ period_error }}</p>
+  <p class="small mb-0">Nenhum indicador foi consultado. Corrija o período informado e reenvie.</p>
+</div>
+{% endif %}
 
 {% if sector_error %}
 <div class="alert alert-danger" role="alert" data-testid="sector-error">
   <p class="fw-semibold mb-1">Setor inválido.</p>
   <p class="small mb-2">{{ sector_error }}</p>
-  <a href="{% url 'services_portal:post_medical_discharge_indicators' %}" class="btn btn-sm btn-outline-danger">
+  <a href="{{ clear_sector_url }}" class="btn btn-sm btn-outline-danger" data-testid="clear-sector">
     Limpar filtro de setor
   </a>
+  <p class="small mb-0 mt-2">O período selecionado é mantido ao limpar apenas o filtro setorial.</p>
 </div>
 {% endif %}
 
+{% if selection %}
 <!-- Seleção setorial -->
 <div class="card border-0 shadow-sm mb-4">
   <div class="card-body">
@@ -74,14 +130,18 @@
       <div class="col-12 col-md-4 d-flex gap-2">
         <button type="submit" id="sector-filter-submit" class="btn btn-sm btn-primary">Filtrar setor</button>
         {% if selected_row and not selected_row.is_hospital %}
-        <a href="{% url 'services_portal:post_medical_discharge_indicators' %}" class="btn btn-sm btn-outline-secondary">Limpar filtro de setor</a>
+        <a href="{{ clear_sector_url }}" class="btn btn-sm btn-outline-secondary" data-testid="clear-sector">Limpar filtro de setor</a>
         {% endif %}
       </div>
+      <input type="hidden" name="periodo" value="{{ selection.preset }}">
+      <input type="hidden" name="agrupamento" value="{{ selection.grouping }}">
+      {% if form_values.data_inicio %}<input type="hidden" name="data_inicio" value="{{ form_values.data_inicio }}">{% endif %}
+      {% if form_values.data_fim %}<input type="hidden" name="data_fim" value="{{ form_values.data_fim }}">{% endif %}
     </form>
     <p class="small text-muted mb-0 mt-2">
       O valor vazio mostra o hospital inteiro. <strong>Setor não identificado</strong> é uma
       chave própria, distinta do hospital, e reúne as altas sem evidência histórica confiável.
-      A referência hospitalar abaixo permanece calculada sobre toda a coorte.
+      A referência hospitalar permanece calculada sobre toda a coorte.
     </p>
   </div>
 </div>
@@ -133,6 +193,49 @@
   </div>
 </div>
 {% endif %}
+
+<!-- Comparação com o período anterior -->
+<div class="card border-0 shadow-sm mb-4" data-testid="comparison-card">
+  <div class="card-body">
+    <h3 class="h6 fw-bold mb-2">Comparação com o período anterior</h3>
+    {% if not selected_comparison %}
+    <p class="small mb-0">
+      Período parcial: não há comparação com um período completo anterior. O valor parcial não
+      recebe variação para não sugerir queda ou aumento artificial.
+    </p>
+    {% else %}
+    <p class="small text-muted mb-2">
+      Janela anterior: {{ selected_comparison.window.start|date:"d/m/Y" }} a
+      {{ selected_comparison.window.end|date:"d/m/Y" }}
+      {% if selected_row.is_hospital %}(hospital inteiro){% else %}(mesmo filtro de setor){% endif %}.
+    </p>
+    {% if selected_comparison.is_available %}
+    <p class="small mb-1">
+      Mediana do escopo no período anterior:
+      <strong>{{ selected_comparison.median_hours|floatformat:1 }} h</strong>
+      ({{ selected_comparison.valid }} de {{ selected_comparison.captured }} altas capturadas com
+      horários válidos)
+      {% if selected_comparison.delta_hours is not None %}
+      · <span data-testid="comparison-delta">Variação: {% if selected_comparison.delta_hours > 0 %}+{% endif %}{{ selected_comparison.delta_hours|floatformat:1 }} h</span>
+      {% endif %}
+    </p>
+    {% else %}
+    <p class="small mb-1" data-testid="comparison-unavailable">
+      Indisponível para comparação: nenhum intervalo válido do escopo na janela anterior
+      ({{ selected_comparison.valid }} de {{ selected_comparison.captured }} altas capturadas com
+      horários válidos). Ausência de registro anterior não é uma variação de zero.
+    </p>
+    {% endif %}
+    {% if hospital_comparison and hospital_comparison.is_available %}
+    <p class="small text-muted mb-0">
+      Referência hospitalar da janela anterior: {{ hospital_comparison.median_hours|floatformat:1 }} h
+      ({{ hospital_comparison.valid }} de {{ hospital_comparison.captured }} altas capturadas com
+      horários válidos).
+    </p>
+    {% endif %}
+    {% endif %}
+  </div>
+</div>
 
 {% if not indicators.has_captured_exits %}
 <div class="alert alert-secondary" role="status">
@@ -202,7 +305,7 @@
         {% if indicators.equivalent_beds is not None %}
         <p class="h4 fw-bold mb-0">{{ indicators.equivalent_beds|floatformat:2 }}</p>
         <p class="small text-muted mb-0">
-          Dias-leito divididos pelos {{ indicators.period_days|floatformat:0 }} dias civis do período
+          Dias-leito divididos pelo denominador temporal do período
         </p>
         {% else %}
         <p class="h5 fw-bold mb-0 text-muted">Indisponível</p>
@@ -237,6 +340,92 @@
   </p>
 </div>
 {% endif %}
+
+<!-- Tendência -->
+<div class="card border-0 shadow-sm mb-4">
+  <div class="card-body">
+    <h3 class="h6 fw-bold mb-1">Tendência da duração mediana</h3>
+    <p class="small text-muted mb-3">
+      {% if selection.grouping == "monthly" %}Buckets de mês civil{% else %}Buckets de semana iniciada na segunda-feira{% endif %}
+      recortados pela janela selecionada. Bucket sem intervalo válido permanece no eixo com valor
+      nulo (não zero). A série nunca é uma taxa oficial de ocupação.
+    </p>
+    <div style="position: relative; height: 320px;">
+      <canvas id="trend-chart" aria-label="Tendência da duração mediana em horas por bucket" role="img"></canvas>
+    </div>
+    {% if not trend.has_valid_bucket %}
+    <p class="small text-muted mt-2 mb-0">
+      Nenhum bucket possui intervalo válido; os pontos ficam indisponíveis em vez de zero.
+    </p>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card border-0 shadow-sm mb-4">
+  <div class="card-body">
+    <h3 class="h6 fw-bold mb-1">Tabela acessível da tendência</h3>
+    <p class="small text-muted mb-3">
+      Visão mais detalhada que o gráfico: cada bucket mostra <strong>N</strong>,
+      <strong>V</strong>, cobertura (<strong>V/N</strong>), mediana{% if trend.reference_visible %},
+      mediana hospitalar independente{% endif %}, <strong>P90</strong>,
+      <strong>horas-leito</strong>, <strong>dias efetivos</strong> (<strong>T</strong>),
+      <strong>dias-leito</strong> (<strong>D</strong>) e <strong>leitos equivalentes</strong>
+      (<strong>L = D / T</strong>) sobre a duração efetiva do bucket recortado pela janela.
+      Borda parcial indicada por “parcial”.
+    </p>
+    <div class="table-responsive">
+      <table class="table table-sm align-middle mb-0" data-testid="trend-table">
+        <thead>
+          <tr>
+            <th scope="col">Bucket</th>
+            <th scope="col" class="text-end">N</th>
+            <th scope="col" class="text-end">V</th>
+            <th scope="col" class="text-end">V/N</th>
+            <th scope="col" class="text-end">Mediana</th>
+            {% if trend.reference_visible %}
+            <th scope="col" class="text-end">Mediana hospitalar</th>
+            {% endif %}
+            <th scope="col" class="text-end">P90</th>
+            <th scope="col" class="text-end">Horas-leito</th>
+            <th scope="col" class="text-end">Dias efetivos (T)</th>
+            <th scope="col" class="text-end">Dias-leito (D)</th>
+            <th scope="col" class="text-end">Leitos equivalentes (L)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for bucket in trend.buckets %}
+          <tr data-testid="trend-row"
+              data-bucket-start="{{ bucket.start|date:'Y-m-d' }}"
+              data-bucket-end="{{ bucket.end|date:'Y-m-d' }}"
+              data-captured="{{ bucket.captured }}"
+              data-valid="{{ bucket.valid }}">
+            <td>
+              {{ bucket.label }}
+              {% if bucket.is_partial_edge %}<span class="badge bg-light text-dark border">parcial</span>{% endif %}
+            </td>
+            <td class="text-end">{{ bucket.captured }}</td>
+            <td class="text-end">{{ bucket.valid }}</td>
+            <td class="text-end">{% if bucket.valid_percent is not None %}{{ bucket.valid_percent|floatformat:1 }}%{% else %}—{% endif %}</td>
+            <td class="text-end" data-testid="trend-median">{% if bucket.median_hours is not None %}{{ bucket.median_hours|floatformat:1 }} h{% else %}—{% endif %}</td>
+            {% if trend.reference_visible %}
+            <td class="text-end">{% if bucket.hospital_median_hours is not None %}{{ bucket.hospital_median_hours|floatformat:1 }} h{% else %}—{% endif %}</td>
+            {% endif %}
+            <td class="text-end">{% if bucket.p90_hours is not None %}{{ bucket.p90_hours|floatformat:1 }} h{% else %}—{% endif %}</td>
+            <td class="text-end">{% if bucket.bed_hours is not None %}{{ bucket.bed_hours|floatformat:1 }} h{% else %}—{% endif %}</td>
+            <td class="text-end">{{ bucket.effective_days|floatformat:2 }}</td>
+            <td class="text-end">{% if bucket.bed_days is not None %}{{ bucket.bed_days|floatformat:2 }}{% else %}—{% endif %}</td>
+            <td class="text-end">{% if bucket.equivalent_beds is not None %}{{ bucket.equivalent_beds|floatformat:2 }}{% else %}—{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="small text-muted mb-0 mt-2">
+      “—” indica indisponível: não há intervalo válido no bucket, ou a duração efetiva do bucket
+      recortado é menor ou igual a zero. Zero só aparece quando há intervalo válido de duração zero.
+    </p>
+  </div>
+</div>
 
 <!-- Perdas temporais -->
 <div class="card border-0 shadow-sm mb-4">
@@ -369,7 +558,7 @@
             <td class="text-end">{% if row.bed_days is not None %}{{ row.bed_days|floatformat:2 }}{% else %}—{% endif %}</td>
             <td class="text-end">{% if row.equivalent_beds is not None %}{{ row.equivalent_beds|floatformat:2 }}{% else %}—{% endif %}</td>
             <td class="text-end">{% if row.max_lag_hours is not None %}{{ row.max_lag_hours|floatformat:1 }} h{% else %}—{% endif %}</td>
-            <td class="text-end"><a class="small" href="?setor={{ row.selector_value|urlencode }}">Selecionar</a></td>
+            <td class="text-end"><a class="small" href="{{ sector_link_prefix }}setor={{ row.selector_value|urlencode }}">Selecionar</a></td>
           </tr>
           {% endfor %}
           <tr data-testid="sector-row-unknown" class="table-light">
@@ -382,7 +571,7 @@
             <td class="text-end">{% if projection.unknown_row.bed_days is not None %}{{ projection.unknown_row.bed_days|floatformat:2 }}{% else %}—{% endif %}</td>
             <td class="text-end">{% if projection.unknown_row.equivalent_beds is not None %}{{ projection.unknown_row.equivalent_beds|floatformat:2 }}{% else %}—{% endif %}</td>
             <td class="text-end">{% if projection.unknown_row.max_lag_hours is not None %}{{ projection.unknown_row.max_lag_hours|floatformat:1 }} h{% else %}—{% endif %}</td>
-            <td class="text-end"><a class="small" href="?setor={{ unknown_sector_key|urlencode }}">Selecionar</a></td>
+            <td class="text-end"><a class="small" href="{{ sector_link_prefix }}setor={{ unknown_sector_key|urlencode }}">Selecionar</a></td>
           </tr>
           <tr class="table-secondary">
             <th scope="row">Total hospitalar (reconciliação)</th>
@@ -444,31 +633,59 @@
   <div class="card-body">
     <h3 class="h6 fw-bold mb-3">Metodologia</h3>
 
+    <h4 class="h6 fw-semibold">Período, comparação e tendência</h4>
+    <p class="small text-muted">
+      Uma única seleção de período governa cards, tabela e gráfico. O padrão é o mês civil
+      completo anterior; os demais presets são o mês atual (parcial, limitado ao instante da
+      consulta), os últimos 90 dias civis completos terminando ontem, os últimos 12 meses civis
+      completos terminando no mês anterior e um intervalo personalizado inclusivo de até 366 dias
+      corridos. Datas futuras, invertidas ou acima do limite são recusadas com mensagem acionável,
+      sem consulta analítica.
+    </p>
+    <p class="small text-muted">
+      A comparação padrão usa o mês civil imediatamente anterior. Os demais períodos completos
+      comparam com janela imediatamente anterior de igual número de dias. Períodos parciais não
+      recebem variação, para não comparar meses incompletos com períodos completos. A comparação
+      mantém o mesmo escopo: quando um setor está selecionado, o período anterior é lido com o
+      mesmo filtro e a referência hospitalar é mostrada separadamente.
+    </p>
+    <p class="small text-muted">
+      A tendência usa buckets de semana iniciada na segunda-feira ou de mês civil, sempre
+      recortados pela janela selecionada e marcados como parciais nas bordas. Cada alta pertence
+      a um único bucket pela data local da saída e o intervalo completo permanece nesse bucket:
+      a duração nunca é repartida entre calendário, meses ou setores. O denominador de leitos
+      equivalentes de cada bucket é a duração efetiva do bucket recortado pela janela, e fica
+      indisponível quando essa duração é menor ou igual a zero.
+    </p>
+
     <h4 class="h6 fw-semibold">Coorte e atribuição temporal</h4>
     <p class="small text-muted">
       A coorte é definida pela data local de saída efetiva (<code>saida_em</code>) em
       America/Bahia, nunca pela data da alta médica nem pela execução da extração. O intervalo
       completo <code>saida_em - alta_em</code> é somado uma única vez e atribuído integralmente
-      à data de saída, inclusive quando a alta médica ocorreu antes do período selecionado.
-      Os resultados pertencem à coorte de saídas e não representam a ocupação física exata de
-      cada dia do calendário.
+      à saída, inclusive quando a alta médica ocorreu antes do período selecionado. Os resultados
+      pertencem à coorte de saídas e não representam a ocupação física exata de cada dia do
+      calendário.
     </p>
 
     <h4 class="h6 fw-semibold">Unidades equivalentes</h4>
     <p class="small text-muted">
       <strong>H</strong> é a soma das durações em horas-leito. <strong>D = H / 24</strong> é o
       total em dias-leito equivalentes. <strong>L = D / T</strong> é o total em leitos
-      equivalentes da coorte, com <strong>T = {{ indicators.period_days|floatformat:0 }} dias
-      civis</strong> do período. Não há divisão adicional pelo número de pacientes, altas ou
-      leitos. Esses valores não representam vagas simultâneas, ocupação física medida ou
-      capacidade garantidamente recuperável.
+      equivalentes da coorte, com <strong>T</strong> igual aos dias civis inclusivos do período ou,
+      em período parcial, ao tempo decorrido desde o início local dividido por 24 h. Quando
+      <strong>T &lt;= 0</strong>, <strong>L</strong> fica indisponível em vez de dividir por zero.
+      Não há divisão adicional pelo número de pacientes, altas ou leitos. Esses valores não
+      representam vagas simultâneas, ocupação física medida ou capacidade garantidamente
+      recuperável.
     </p>
 
     <h4 class="h6 fw-semibold">Quantis</h4>
     <p class="small text-muted">
       Mediana (q = 0,5) e percentil 90 (q = 0,9) são calculados sobre os intervalos individuais
       válidos, em ordem crescente, na posição (n - 1) × q, com interpolação linear entre os
-      vizinhos. Não é usada média de medianas nem soma de valores arredondados.
+      vizinhos. Não é usada média de medianas nem soma de valores arredondados, e o
+      arredondamento acontece somente na apresentação.
     </p>
 
     <h4 class="h6 fw-semibold">Validade e ausência</h4>
@@ -522,4 +739,91 @@
     </p>
   </div>
 </div>
+{% endif %}
+{% endblock %}
+
+{% block extra_js %}
+{% if trend_data %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+{{ trend_data|json_script:"trend-data" }}
+<script>
+  'use strict';
+
+  (function () {
+    var element = document.getElementById('trend-data');
+    var canvas = document.getElementById('trend-chart');
+    if (!element || !canvas) return;
+    if (typeof Chart === 'undefined') {
+      console.error('Prisma: Chart.js nao carregou');
+      return;
+    }
+
+    var data = JSON.parse(element.textContent);
+    var datasets = [{
+      label: 'Mediana do escopo (h)',
+      data: data.selected_median,
+      borderColor: '#0D6EFD',
+      backgroundColor: 'transparent',
+      borderWidth: 2,
+      pointRadius: 3,
+      tension: 0,
+      spanGaps: false,
+    }];
+    if (data.reference_visible) {
+      datasets.push({
+        label: 'Mediana hospitalar (h)',
+        data: data.hospital_median,
+        borderColor: '#DC2626',
+        backgroundColor: 'transparent',
+        borderWidth: 2,
+        borderDash: [5, 3],
+        pointRadius: 0,
+        tension: 0,
+        spanGaps: false,
+      });
+    }
+
+    new Chart(canvas.getContext('2d'), {
+      type: 'line',
+      data: { labels: data.labels, datasets: datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            display: true,
+            position: 'bottom',
+            labels: { boxWidth: 12, padding: 8, font: { size: 10 } },
+          },
+          tooltip: {
+            callbacks: {
+              label: function (context) {
+                var index = context.dataIndex;
+                if (context.raw === null || context.raw === undefined) {
+                  return context.dataset.label + ': indisponível (sem intervalo válido)';
+                }
+                var line = context.dataset.label + ': ' + context.raw.toFixed(1) + ' h';
+                // Only the selected-scope series carries the bucket counts in
+                // the payload. The hospital median is computed independently,
+                // so its tooltip never reuses the selected scope's N/V.
+                if (context.datasetIndex === 0) {
+                  line += ' — N=' + data.captured[index] + ', V=' + data.valid[index];
+                }
+                return line;
+              },
+            },
+          },
+        },
+        scales: {
+          y: {
+            beginAtZero: true,
+            title: { display: true, text: 'Duração mediana em horas' },
+          },
+        },
+      },
+    });
+  })();
+</script>
+{% endif %}
 {% endblock %}

@@ -19,6 +19,42 @@
   </a>
 </div>
 
+<!-- PMDS-S3: compact previous-month summary and entry to the dedicated analysis -->
+<div class="card border-0 shadow-sm mb-4" data-testid="discharge-summary">
+  <div class="card-body">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+      <div>
+        <p class="text-muted small mb-1">
+          Permanência após alta médica — mês civil completo anterior
+        </p>
+        <p class="mb-1">
+          <strong>{{ previous_month_summary.period.start|date:"d/m/Y" }} a {{ previous_month_summary.period.end|date:"d/m/Y" }}</strong>
+        </p>
+        {% if previous_month_summary.has_valid %}
+        <p class="mb-0 small">
+          Mediana até a saída
+          <strong data-testid="discharge-summary-median">{{ previous_month_summary.median_hours|floatformat:1 }} h</strong>
+          ·
+          <span data-testid="discharge-summary-coverage">{{ previous_month_summary.valid }} de {{ previous_month_summary.captured }} altas capturadas com horários válidos</span>
+        </p>
+        {% else %}
+        <p class="mb-0 small text-muted">
+          Indisponível para o período ·
+          <span data-testid="discharge-summary-coverage">{{ previous_month_summary.valid }} de {{ previous_month_summary.captured }} altas capturadas com horários válidos</span>
+        </p>
+        {% endif %}
+        <p class="small text-muted mb-0 mt-1">
+          Resumo calculado somente sobre os horários de alta médica e saída, sem atribuição de
+          setor e sem herdar o período do gráfico abaixo.
+        </p>
+      </div>
+      <a href="{{ previous_month_summary.url }}" class="btn btn-sm btn-outline-primary" data-testid="discharge-summary-link">
+        <i class="bi bi-graph-up me-1"></i> Ver análise completa do mês anterior
+      </a>
+    </div>
+  </div>
+</div>
+
 <!-- Period selector -->
 <div class="d-flex gap-2 mb-4 flex-wrap">
   <span class="text-muted small align-self-center me-2">Período:</span>

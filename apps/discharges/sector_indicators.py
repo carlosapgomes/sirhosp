@@ -143,6 +143,18 @@ class AttributedExit:
     observed_at: datetime | None = None
 
 
+def attributed_code(exit: AttributedExit) -> str:
+    """Normalized operational code of one exit; empty when not identified.
+
+    Single spelling of the rule shared by the sector projection and by the
+    trend scope filter, so a blank code and a non-identified reason can never
+    be classified differently in the two places.
+    """
+    if exit.reason != REASON_IDENTIFIED:
+        return ""
+    return (exit.sector_code or "").strip()
+
+
 @dataclass(frozen=True)
 class AttributionPartition:
     """Primary attribution partition of the captured exits; it sums to ``N``."""
@@ -345,7 +357,7 @@ def build_sector_projection(
         if lag is not None:
             global_lags.append(lag)
 
-        code = (exit.sector_code or "").strip()
+        code = attributed_code(exit)
         if reason == REASON_IDENTIFIED and not code:
             reason = REASON_MISSING_CODE
 
@@ -436,16 +448,14 @@ def build_sector_projection(
     )
 
 
-def resolve_sector_selection(
+def find_scope_row(
     projection: SectorProjection, raw_value: str | None
-) -> SectorRow:
-    """Resolve the selector value to a scope row.
+) -> SectorRow | None:
+    """Scope row for a selector value, or ``None`` when it is not present.
 
-    ``""`` means the full hospital reference and ``UNKNOWN_SECTOR_KEY`` the
-    dedicated unknown row. Known operational codes are always encoded as
-    ``sector:<code>``; this keeps a real code equal to the sentinel or to the
-    prefix itself selectable. Any other value raises instead of silently
-    showing the hospital.
+    Callers that must not fail silently use this lookup for a *comparison*
+    window, where a sector absent from the preceding cohort is an explicit
+    unavailability rather than an invalid current filter.
     """
     value = (raw_value or "").strip()
     if value == "":
@@ -457,6 +467,23 @@ def resolve_sector_selection(
         for row in projection.sector_rows:
             if row.code == code:
                 return row
+    return None
+
+
+def resolve_sector_selection(
+    projection: SectorProjection, raw_value: str | None
+) -> SectorRow:
+    """Resolve the selector value to a scope row.
+
+    ``""`` means the full hospital reference and ``UNKNOWN_SECTOR_KEY`` the
+    dedicated unknown row. Known operational codes are always encoded as
+    ``sector:<code>``; this keeps a real code equal to the sentinel or to the
+    prefix itself selectable. Any other value raises instead of silently
+    showing the hospital.
+    """
+    row = find_scope_row(projection, raw_value)
+    if row is not None:
+        return row
     raise UnknownSectorError(
         "O setor informado não existe nesta coorte. "
         "Selecione outro setor ou limpe o filtro de setor."

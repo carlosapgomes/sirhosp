@@ -161,17 +161,21 @@ class TestAuthenticationAndPrivacy:
 
         assert DischargeRecord.objects.count() == records_before
 
-    def test_page_has_no_period_controls_and_links_back_to_discharges(
+    def test_page_has_period_and_sector_controls_and_links_back_to_discharges(
         self, admin_client, page_url: str
     ) -> None:
         response = admin_client.get(page_url)
 
         assert response.status_code == 200
         content = response.content.decode()
-        # PMDS-S2 adds the sector GET filter; period/date presets remain S3.
+        # PMDS-S2 adds the sector GET filter and PMDS-S3 the period controls.
         assert re.search(r'<form[^>]*method="get"', content, re.IGNORECASE) is not None
         assert "name=\"setor\"" in content
-        assert "name=\"periodo\"" not in content
+        assert "name=\"periodo\"" in content
+        assert "name=\"agrupamento\"" in content
+        assert "name=\"data_inicio\"" in content
+        assert "name=\"data_fim\"" in content
+        # The volume-chart day window is never inherited by this page.
         assert "name=\"dias\"" not in content
         assert reverse("services_portal:discharge_chart") in content
         assert "Voltar para Altas por Dia" in content

@@ -53,8 +53,14 @@ EXTERNAL_HTTP_PROBE = (
 BROWSER_ARGS = ("--host-resolver-rules=MAP pmds-s2-external.invalid 127.0.0.1",)
 
 # Shell CDN URL -> pinned fixture filename and MIME type. Same shell assets
-# used by the existing browser harness; this page loads no chart library.
+# used by the existing browser harness plus the pinned Chart.js 4.4.0 payload
+# that the discharge pages load.
 ALL_ROUTES: tuple[tuple[str, str, str], ...] = (
+    (
+        "https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js",
+        "chart.js-4.4.0.umd.min.js",
+        "text/javascript",
+    ),
     (
         "https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css",
         "bootstrap-5.3.3.min.css",
@@ -455,5 +461,335 @@ class TestRealSectorJourney:
         assert selected_value == ""
         assert page.locator("[data-testid='selected-scope']").count() == 0
         assert page.locator("[data-testid='hospital-median']").count() == 1
+        assert errors == []
+        assert aborted == []
+
+
+CHART_JS_ROUTE = "https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
+S3_NOW = datetime(2025, 12, 8, 14, 30, tzinfo=TZ)
+
+
+def _seed_period_scene() -> None:
+    """Synthetic November cohort across weeks and scopes, plus one unknown.
+
+    P1 settles in ``CLINICA MEDICA`` (640) on 04/11 with 6 h, P2 in
+    ``UTI GERAL`` (641) on 06/11 with 10 h, and P3 exits on 12/11 with 4 h
+    without any historical link (unknown sector).
+    """
+    _complete_photo(
+        datetime(2025, 11, 4, 7, 0, tzinfo=TZ),
+        [("P1", "640", "CLINICA MEDICA", "L01")],
+    )
+    _complete_photo(
+        datetime(2025, 11, 6, 9, 0, tzinfo=TZ),
+        [("P2", "641", "UTI GERAL", "L02")],
+    )
+    admission_one = _admission(
+        "P1", start=datetime(2025, 10, 30, 8, 0, tzinfo=TZ)
+    )
+    admission_two = _admission(
+        "P2", start=datetime(2025, 11, 1, 8, 0, tzinfo=TZ)
+    )
+    _discharge(
+        "P1",
+        exit_at=datetime(2025, 11, 4, 14, 0, tzinfo=TZ),
+        admission=admission_one,
+        alta_hours=6,
+    )
+    _discharge(
+        "P2",
+        exit_at=datetime(2025, 11, 6, 16, 0, tzinfo=TZ),
+        admission=admission_two,
+        alta_hours=10,
+    )
+    _discharge(
+        "P3",
+        exit_at=datetime(2025, 11, 12, 12, 0, tzinfo=TZ),
+        admission=None,
+        alta_hours=4,
+    )
+
+
+def _chart_snapshot(page: Page) -> dict:
+    """Read the real Chart.js instance bound to the trend canvas."""
+    snapshot = page.evaluate(
+        """() => {
+            const canvas = document.getElementById('trend-chart');
+            const payload = JSON.parse(
+                document.getElementById('trend-data').textContent
+            );
+            const built = window.Chart ? Chart.getChart(canvas) : null;
+            return {
+                version: window.Chart ? Chart.version : null,
+                isChartInstance: !!(built && built.data && built.data.datasets),
+                payload: payload,
+                labels: built ? built.data.labels : null,
+                selected: built ? built.data.datasets[0].data : null,
+                hospital: built && built.data.datasets.length > 1
+                    ? built.data.datasets[1].data : null,
+            };
+        }"""
+    )
+    assert snapshot is not None
+    return snapshot
+
+
+def _trend_rows(page: Page) -> list[dict[str, str]]:
+    return page.locator("[data-testid='trend-row']").evaluate_all(
+        """nodes => nodes.map(node => ({
+            start: node.dataset.bucketStart,
+            end: node.dataset.bucketEnd,
+            captured: node.dataset.captured,
+            valid: node.dataset.valid,
+            median: node.querySelector("[data-testid='trend-median']").innerText.trim(),
+        }))"""
+    )
+
+
+def _tooltip_lines(page: Page, index: int) -> list[str]:
+    """Read the real Chart.js tooltip lines for one bucket index.
+
+    The active elements are set on the real instance returned by
+    ``Chart.getChart``; the tooltip is then recomputed by the library itself,
+    so the registered ``label`` callbacks run exactly as on a real hover.
+    """
+    lines = page.evaluate(
+        """(index) => {
+            const canvas = document.getElementById('trend-chart');
+            const chart = Chart.getChart(canvas);
+            const elements = chart.data.datasets.map((_dataset, datasetIndex) => (
+                {datasetIndex, index}
+            ));
+            chart.tooltip.setActiveElements(elements, {x: 0, y: 0});
+            chart.tooltip.update();
+            return chart.tooltip.body.map(item => item.lines.join(' '));
+        }""",
+        index,
+    )
+    assert lines
+    return lines
+
+
+def _format_hours(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1f}".replace(".", ",") + " h"
+
+
+@pytest.mark.django_db(transaction=True)
+class TestPeriodTrendJourney:
+    """Real browser journey: altas → summary → analysis → periods → trend."""
+
+    def test_summary_analysis_filters_and_real_chart(
+        self, live_server, routed_browser_page, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(timezone, "now", lambda: S3_NOW)
+        new_page, served, aborted = routed_browser_page
+        _make_user(username="pmds_s3_browser")
+        _seed_period_scene()
+        page = new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        _login(page, live_server.url, "pmds_s3_browser")
+
+        # 1. Compact entry on the existing discharge page.
+        page.goto(f"{live_server.url}/painel/altas/", wait_until="domcontentloaded")
+        page.wait_for_selector("[data-testid='discharge-summary']", timeout=15000)
+        summary = page.locator("[data-testid='discharge-summary']").inner_text()
+        assert "01/11/2025" in summary
+        assert "30/11/2025" in summary
+        # Median of the three individual durations (4 h, 6 h, 10 h).
+        assert "6,0 h" in summary
+        assert "3 de 3" in summary
+        # The volume series and its own day window are untouched.
+        assert page.locator("#dischargeChart").count() == 1
+        assert page.locator("text=SMA 7 dias").count() >= 1
+
+        with page.expect_navigation():
+            page.click("[data-testid='discharge-summary-link']")
+        assert page.url.split("?")[0].endswith("/painel/altas/permanencia/")
+        assert "periodo=previous_month" in page.url
+        assert "dias=" not in page.url
+
+        # 2. Analysis opens on the previous complete month with a real chart.
+        page.wait_for_selector("#period-filter", timeout=15000)
+        effective = page.locator("[data-testid='period-effective']").inner_text()
+        assert "01/11/2025" in effective
+        assert "30/11/2025" in effective
+
+        snapshot = _chart_snapshot(page)
+        assert snapshot["version"] == "4.4.0"
+        assert snapshot["isChartInstance"] is True
+        assert snapshot["labels"] == [
+            "01/11/2025 a 02/11/2025",
+            "03/11/2025 a 09/11/2025",
+            "10/11/2025 a 16/11/2025",
+            "17/11/2025 a 23/11/2025",
+            "24/11/2025 a 30/11/2025",
+        ]
+        assert snapshot["selected"] == [None, 8.0, 4.0, None, None]
+        assert snapshot["hospital"] is None
+        assert snapshot["payload"]["selected_median"] == snapshot["selected"]
+
+        rows = _trend_rows(page)
+        assert [row["start"] for row in rows] == [
+            "2025-11-01",
+            "2025-11-03",
+            "2025-11-10",
+            "2025-11-17",
+            "2025-11-24",
+        ]
+        assert [row["median"] for row in rows] == [
+            _format_hours(value) for value in snapshot["selected"]
+        ]
+
+        # 3. Sector filter keeps the hospital reference in the same buckets.
+        page.select_option("#id_setor", "sector:640")
+        with page.expect_navigation():
+            page.click("#sector-filter-submit")
+        assert "setor=sector%3A640" in page.url or "setor=sector:640" in page.url
+        selected = page.locator("[data-testid='selected-scope']").inner_text()
+        assert "640" in selected
+        assert "6,0" in selected
+        filtered = _chart_snapshot(page)
+        assert filtered["selected"] == [None, 6.0, None, None, None]
+        assert filtered["hospital"] == [None, 8.0, 4.0, None, None]
+        table_text = page.locator("[data-testid='trend-table']").inner_text()
+        assert "Mediana hospitalar" in table_text
+        assert "8,0 h" in table_text
+
+        # 4. Dedicated unknown-sector scope.
+        page.select_option("#id_setor", UNKNOWN_SECTOR_KEY)
+        with page.expect_navigation():
+            page.click("#sector-filter-submit")
+        unknown = page.locator("[data-testid='selected-scope']").inner_text()
+        assert "Setor não identificado" in unknown
+        assert _chart_snapshot(page)["selected"] == [None, None, 4.0, None, None]
+
+        # 5. Clearing the sector keeps the selected period.
+        with page.expect_navigation():
+            page.click("[data-testid='clear-sector']")
+        assert "periodo=previous_month" in page.url
+        assert "setor=" not in page.url
+        assert page.locator("[data-testid='selected-scope']").count() == 0
+
+        # 6. Custom period with weekly buckets intersected by the window.
+        page.select_option("#id_periodo", "custom")
+        page.fill("#id_data_inicio", "2025-11-05")
+        page.fill("#id_data_fim", "2025-11-11")
+        with page.expect_navigation():
+            page.click("#period-filter-submit")
+        assert "periodo=custom" in page.url
+        custom_effective = page.locator("[data-testid='period-effective']").inner_text()
+        assert "05/11/2025" in custom_effective
+        assert "11/11/2025" in custom_effective
+        custom_chart = _chart_snapshot(page)
+        assert custom_chart["labels"] == [
+            "05/11/2025 a 09/11/2025",
+            "10/11/2025 a 11/11/2025",
+        ]
+        assert custom_chart["selected"] == [10.0, None]
+        assert [row["median"] for row in _trend_rows(page)] == [
+            _format_hours(10.0),
+            _format_hours(None),
+        ]
+
+        # 7. Monthly grouping over the same custom window.
+        page.select_option("#id_agrupamento", "monthly")
+        with page.expect_navigation():
+            page.click("#period-filter-submit")
+        assert "agrupamento=monthly" in page.url
+        monthly_chart = _chart_snapshot(page)
+        assert monthly_chart["labels"] == ["11/2025"]
+        assert monthly_chart["selected"] == [10.0]
+
+        # 8. Empty cohort stays explicit and the axis keeps its buckets.
+        page.select_option("#id_periodo", "custom")
+        page.fill("#id_data_inicio", "2025-09-01")
+        page.fill("#id_data_fim", "2025-09-07")
+        with page.expect_navigation():
+            page.click("#period-filter-submit")
+        assert "Nenhuma alta capturada no período." in page.content()
+        empty_chart = _chart_snapshot(page)
+        assert empty_chart["selected"] == [None]
+        assert _trend_rows(page)[0]["median"] == _format_hours(None)
+
+        # 9. Invalid custom request is actionable and reads nothing.
+        page.goto(
+            f"{live_server.url}/painel/altas/permanencia/?periodo=custom",
+            wait_until="domcontentloaded",
+        )
+        assert page.locator("[data-testid='period-error']").count() == 1
+        assert "Data inicial" in page.locator("[data-testid='period-error']").inner_text()
+
+        # 10. Return to the existing discharge page.
+        with page.expect_navigation():
+            page.click("text=Voltar para Altas por Dia")
+        assert page.url.split("?")[0].endswith("/painel/altas/")
+        assert page.locator("[data-testid='discharge-summary']").count() == 1
+
+        assert errors == []
+        assert aborted == []
+        assert CHART_JS_ROUTE in served
+
+    def test_hospital_tooltip_never_reuses_the_selected_scope_counts(
+        self, live_server, routed_browser_page, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(timezone, "now", lambda: S3_NOW)
+        new_page, _served, aborted = routed_browser_page
+        _make_user(username="pmds_s3_tooltip")
+        _seed_period_scene()
+        page = new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        _login(page, live_server.url, "pmds_s3_tooltip")
+        page.goto(
+            f"{live_server.url}/painel/altas/permanencia/?periodo=previous_month"
+            "&agrupamento=weekly&setor=sector%3A640",
+            wait_until="domcontentloaded",
+        )
+        page.wait_for_selector("[data-testid='trend-table']", timeout=15000)
+
+        # 03/11–09/11 has one selected exit (6 h) and two hospital exits
+        # (6 h + 10 h): the two scopes carry different counts by construction.
+        row = page.locator("[data-testid='trend-row']").nth(1)
+        assert row.get_attribute("data-captured") == "1"
+        assert row.get_attribute("data-valid") == "1"
+
+        lines = _tooltip_lines(page, 1)
+        selected_line = next(line for line in lines if line.startswith("Mediana do escopo"))
+        hospital_line = next(line for line in lines if line.startswith("Mediana hospitalar"))
+
+        assert selected_line == "Mediana do escopo (h): 6.0 h — N=1, V=1"
+        # The hospital median is independent (8.0 h over N=2, V=2); its tooltip
+        # must never present the selected scope's counts as if they were its own.
+        assert hospital_line == "Mediana hospitalar (h): 8.0 h"
+        assert errors == []
+        assert aborted == []
+
+    def test_mobile_keeps_the_accessible_table_values(
+        self, live_server, routed_browser_page, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(timezone, "now", lambda: S3_NOW)
+        new_page, _served, aborted = routed_browser_page
+        _make_user(username="pmds_s3_mobile")
+        _seed_period_scene()
+        page = new_page(viewport={"width": 390, "height": 844})
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        _login(page, live_server.url, "pmds_s3_mobile")
+        page.goto(
+            f"{live_server.url}/painel/altas/permanencia/",
+            wait_until="domcontentloaded",
+        )
+        page.wait_for_selector("[data-testid='trend-table']", timeout=15000)
+
+        table = page.locator("[data-testid='trend-table']")
+        assert table.is_visible()
+        assert "8,0 h" in table.inner_text()
+        assert "4,0 h" in table.inner_text()
+        assert page.locator("#trend-chart").is_visible()
+        assert _chart_snapshot(page)["selected"] == [None, 8.0, 4.0, None, None]
         assert errors == []
         assert aborted == []
