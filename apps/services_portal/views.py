@@ -58,12 +58,16 @@ from apps.census.models import (
     Specialty,
     Ward,
 )
+from apps.census.services import MINIMUM_CENSUS_SECTORS
 from apps.deaths.models import DailyDeathCount, DeathRecord
-from apps.discharges.indicators import (
-    hospital_indicators,
-    previous_complete_month,
-)
+from apps.discharges.indicators import previous_complete_month
 from apps.discharges.models import DischargeRecord
+from apps.discharges.sector_indicators import (
+    UNKNOWN_SECTOR_KEY,
+    UnknownSectorError,
+    resolve_sector_selection,
+    sector_projection,
+)
 from apps.ingestion.extractors.patient_flow_snapshot import (
     OUTCOME_RECENT_ENCOUNTER_WITHOUT_ADMISSION,
 )
@@ -684,28 +688,47 @@ def discharge_chart(request: HttpRequest) -> HttpResponse:
 @login_required
 @require_GET
 def post_medical_discharge_indicators(request: HttpRequest) -> HttpResponse:
-    """Hospital indicators for the previous complete local calendar month.
+    """Hospital and historical-sector indicators for the previous month.
 
-    PMDS-S1: a read-only projection of the interval between ``alta_em`` and
-    ``saida_em``, selected by the exit's ``America/Bahia`` date. The view
-    freezes one ``as_of``, asks the discharge domain for the aggregate
-    projection and renders it; this slice has no period, sector or trend
-    controls and no write path.
+    PMDS-S1 provides the temporal hospital projection; PMDS-S2 adds the
+    conservative last-census sector attribution and a selector whose empty
+    value is the full hospital reference. The view freezes one ``as_of``,
+    performs one batch read-only projection, validates the sector value and
+    renders aggregates only. Invalid sector codes return an actionable form
+    error instead of falling back silently to the hospital scope.
     """
     as_of = timezone.now()
-    indicators = hospital_indicators(previous_complete_month(as_of))
+    period = previous_complete_month(as_of)
+    projection = sector_projection(period)
+    raw_sector = request.GET.get("setor", "")
 
-    response = render(
-        request,
-        "services_portal/post_medical_discharge_indicators.html",
-        {
-            "page_title": "Permanência após alta médica",
-            "indicators": indicators,
-            # Only aggregated indicators reach the template; the frozen
-            # instant is shown so a later source correction stays traceable.
-            "as_of_local": timezone.localtime(as_of, BAHIA_TZ),
-        },
-    )
+    context = {
+        "page_title": "Permanência após alta médica",
+        "indicators": projection.hospital,
+        "projection": projection,
+        "unknown_sector_key": UNKNOWN_SECTOR_KEY,
+        "minimum_census_sectors": MINIMUM_CENSUS_SECTORS,
+        # Only aggregated indicators reach the template; the frozen
+        # instant is shown so a later source correction stays traceable.
+        "as_of_local": timezone.localtime(as_of, BAHIA_TZ),
+    }
+    try:
+        selected_row = resolve_sector_selection(projection, raw_sector)
+    except UnknownSectorError as error:
+        context["sector_error"] = str(error)
+        response = render(
+            request,
+            "services_portal/post_medical_discharge_indicators.html",
+            context,
+            status=400,
+        )
+    else:
+        context["selected_row"] = selected_row
+        response = render(
+            request,
+            "services_portal/post_medical_discharge_indicators.html",
+            context,
+        )
     response["Cache-Control"] = "private, no-store"
     return response
 

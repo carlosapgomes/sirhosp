@@ -161,15 +161,16 @@ class TestAuthenticationAndPrivacy:
 
         assert DischargeRecord.objects.count() == records_before
 
-    def test_page_has_no_filter_controls_and_links_back_to_discharges(
+    def test_page_has_no_period_controls_and_links_back_to_discharges(
         self, admin_client, page_url: str
     ) -> None:
         response = admin_client.get(page_url)
 
         assert response.status_code == 200
         content = response.content.decode()
-        # Only the shared logout form posts; this slice ships no GET filter.
-        assert re.search(r'<form[^>]*method="get"', content, re.IGNORECASE) is None
+        # PMDS-S2 adds the sector GET filter; period/date presets remain S3.
+        assert re.search(r'<form[^>]*method="get"', content, re.IGNORECASE) is not None
+        assert "name=\"setor\"" in content
         assert "name=\"periodo\"" not in content
         assert "name=\"dias\"" not in content
         assert reverse("services_portal:discharge_chart") in content

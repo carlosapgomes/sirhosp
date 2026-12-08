@@ -139,6 +139,22 @@ class HospitalIndicators:
         return self.partition.valid > 0
 
 
+@dataclass(frozen=True)
+class TimeAggregate:
+    """Time and equivalent-unit projection shared by every analytical scope.
+
+    ``None`` means unavailable (no valid interval or ``T <= 0``); ``0.0`` is
+    a real observed zero. Keeping one implementation for hospital, sector and
+    unknown scopes prevents divergent unit or quantile rules.
+    """
+
+    bed_hours: float | None
+    bed_days: float | None
+    equivalent_beds: float | None
+    median_hours: float | None
+    p90_hours: float | None
+
+
 def previous_complete_month(as_of: datetime) -> AnalysisPeriod:
     """Last whole local calendar month before the ``as_of`` local date."""
     local_today = timezone.localdate(as_of, timezone=BAHIA_TZ)
@@ -163,6 +179,34 @@ def linear_quantile(values: Sequence[float], quantile: float) -> float | None:
         return lower
     fraction = position - lower_index
     return lower + (ordered[upper_index] - lower) * fraction
+
+
+def time_aggregate(
+    period: AnalysisPeriod, durations_hours: Sequence[float]
+) -> TimeAggregate:
+    """Project hours, bed-days, equivalent beds, median and P90.
+
+    ``durations_hours`` must already contain only temporally valid intervals.
+    """
+    if not durations_hours:
+        return TimeAggregate(
+            bed_hours=None,
+            bed_days=None,
+            equivalent_beds=None,
+            median_hours=None,
+            p90_hours=None,
+        )
+
+    bed_hours = sum(durations_hours)
+    bed_days = bed_hours / HOURS_PER_DAY
+    period_days = period.effective_days
+    return TimeAggregate(
+        bed_hours=bed_hours,
+        bed_days=bed_days,
+        equivalent_beds=bed_days / period_days if period_days > 0 else None,
+        median_hours=linear_quantile(durations_hours, MEDIAN_QUANTILE),
+        p90_hours=linear_quantile(durations_hours, P90_QUANTILE),
+    )
 
 
 def load_exit_observations(period: AnalysisPeriod) -> list[ExitObservation]:
@@ -207,29 +251,16 @@ def build_hospital_indicators(
         missing_medical_discharge=missing_medical_discharge,
         negative_interval=negative_interval,
     )
+    aggregate = time_aggregate(period, durations_hours)
 
-    if valid == 0:
-        return HospitalIndicators(
-            period=period,
-            partition=partition,
-            bed_hours=None,
-            bed_days=None,
-            equivalent_beds=None,
-            median_hours=None,
-            p90_hours=None,
-        )
-
-    bed_hours = sum(durations_hours)
-    bed_days = bed_hours / HOURS_PER_DAY
-    period_days = period.effective_days
     return HospitalIndicators(
         period=period,
         partition=partition,
-        bed_hours=bed_hours,
-        bed_days=bed_days,
-        equivalent_beds=bed_days / period_days if period_days > 0 else None,
-        median_hours=linear_quantile(durations_hours, MEDIAN_QUANTILE),
-        p90_hours=linear_quantile(durations_hours, P90_QUANTILE),
+        bed_hours=aggregate.bed_hours,
+        bed_days=aggregate.bed_days,
+        equivalent_beds=aggregate.equivalent_beds,
+        median_hours=aggregate.median_hours,
+        p90_hours=aggregate.p90_hours,
     )
 
 
