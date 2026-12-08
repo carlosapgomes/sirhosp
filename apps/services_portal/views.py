@@ -59,6 +59,10 @@ from apps.census.models import (
     Ward,
 )
 from apps.deaths.models import DailyDeathCount, DeathRecord
+from apps.discharges.indicators import (
+    hospital_indicators,
+    previous_complete_month,
+)
 from apps.discharges.models import DischargeRecord
 from apps.ingestion.extractors.patient_flow_snapshot import (
     OUTCOME_RECENT_ENCOUNTER_WITHOUT_ADMISSION,
@@ -675,6 +679,35 @@ def discharge_chart(request: HttpRequest) -> HttpResponse:
         "h_end": h_end_str,
     }
     return render(request, "services_portal/discharge_chart.html", context)
+
+
+@login_required
+@require_GET
+def post_medical_discharge_indicators(request: HttpRequest) -> HttpResponse:
+    """Hospital indicators for the previous complete local calendar month.
+
+    PMDS-S1: a read-only projection of the interval between ``alta_em`` and
+    ``saida_em``, selected by the exit's ``America/Bahia`` date. The view
+    freezes one ``as_of``, asks the discharge domain for the aggregate
+    projection and renders it; this slice has no period, sector or trend
+    controls and no write path.
+    """
+    as_of = timezone.now()
+    indicators = hospital_indicators(previous_complete_month(as_of))
+
+    response = render(
+        request,
+        "services_portal/post_medical_discharge_indicators.html",
+        {
+            "page_title": "Permanência após alta médica",
+            "indicators": indicators,
+            # Only aggregated indicators reach the template; the frozen
+            # instant is shown so a later source correction stays traceable.
+            "as_of_local": timezone.localtime(as_of, BAHIA_TZ),
+        },
+    )
+    response["Cache-Control"] = "private, no-store"
+    return response
 
 
 def _moving_average(values: list[int], window: int) -> list[float | None]:

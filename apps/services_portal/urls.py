@@ -15,6 +15,11 @@ urlpatterns = [
     path("monitor/", views.monitor_risco, name="monitor_risco"),
     path("metrica-ingestao/", views.ingestion_metrics, name="ingestion_metrics"),
     path("painel/altas/", views.discharge_chart, name="discharge_chart"),
+    path(
+        "painel/altas/permanencia/",
+        views.post_medical_discharge_indicators,
+        name="post_medical_discharge_indicators",
+    ),
     path("painel/admissoes/", views.admission_chart, name="admission_chart"),
     path("painel/obitos/", views.death_chart, name="death_chart"),
     path("altas/", views.discharge_list, name="discharge_list"),
