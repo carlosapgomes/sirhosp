@@ -17,6 +17,7 @@ from datetime import timezone as dt_timezone
 from io import BytesIO
 from itertools import groupby
 from typing import Any, Iterator
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import openpyxl
@@ -58,8 +59,36 @@ from apps.census.models import (
     Specialty,
     Ward,
 )
+from apps.census.services import MINIMUM_CENSUS_SECTORS
 from apps.deaths.models import DailyDeathCount, DeathRecord
+from apps.discharges.indicators import hospital_indicators, previous_complete_month
 from apps.discharges.models import DischargeRecord
+from apps.discharges.periods import (
+    DEFAULT_GROUPING,
+    DEFAULT_PRESET,
+    GROUPING_LABELS,
+    GROUPING_PARAM,
+    PERIOD_PARAM,
+    PERIOD_PARAM_NAMES,
+    PRESET_LABELS,
+    PRESET_PREVIOUS_MONTH,
+    PeriodSelectionError,
+    comparison_window,
+    parse_period_selection,
+)
+from apps.discharges.sector_indicators import (
+    UNKNOWN_SECTOR_KEY,
+    UnknownSectorError,
+    build_sector_projection,
+    load_attributed_exits,
+    resolve_sector_selection,
+    sector_projection,
+)
+from apps.discharges.trends import (
+    build_scope_comparison,
+    build_trend,
+    trend_chart_data,
+)
 from apps.ingestion.extractors.patient_flow_snapshot import (
     OUTCOME_RECENT_ENCOUNTER_WITHOUT_ADMISSION,
 )
@@ -547,7 +576,8 @@ def discharge_chart(request: HttpRequest) -> HttpResponse:
     """
     dias = _parse_dias_param(request)
 
-    today = timezone.localdate(timezone=BAHIA_TZ)
+    request_as_of = timezone.now()
+    today = timezone.localdate(request_as_of, timezone=BAHIA_TZ)
     window_start = today - timedelta(days=dias)
     axis_dates = [
         window_start + timedelta(days=i)
@@ -661,6 +691,12 @@ def discharge_chart(request: HttpRequest) -> HttpResponse:
         })
     hourly_table.sort(key=lambda r: -r["pct"])
 
+    # PMDS-S3: compact entry to the dedicated analysis. It repeats only the
+    # PMDS-S1 temporal projection of the previous complete month (no census
+    # attribution, no sector resolver) and never inherits ``?dias=``.
+    summary_period = previous_complete_month(request_as_of)
+    summary = hospital_indicators(summary_period)
+
     context = {
         "page_title": "Altas por Dia",
         "chart_data": chart_data,
@@ -673,8 +709,127 @@ def discharge_chart(request: HttpRequest) -> HttpResponse:
         "hourly_table": hourly_table,
         "h_start": h_start_str,
         "h_end": h_end_str,
+        "previous_month_summary": {
+            "period": summary_period,
+            "median_hours": summary.median_hours,
+            "captured": summary.partition.captured,
+            "valid": summary.partition.valid,
+            "has_valid": summary.has_valid_intervals,
+            "url": reverse("services_portal:post_medical_discharge_indicators")
+            + "?"
+            + urlencode({"periodo": PRESET_PREVIOUS_MONTH}),
+        },
     }
     return render(request, "services_portal/discharge_chart.html", context)
+
+
+@login_required
+@require_GET
+def post_medical_discharge_indicators(request: HttpRequest) -> HttpResponse:
+    """Hospital and historical-sector indicators for one selected period.
+
+    PMDS-S1 provides the temporal hospital projection and PMDS-S2 the
+    conservative last-census sector attribution. PMDS-S3 adds the period
+    presets/custom window, the preceding-window comparison and the weekly or
+    monthly trend, all over the same cohort and the same ``as_of``.
+
+    The request is validated before any analytical query: a malformed period
+    or grouping returns an actionable form error, and a sector that does not
+    exist in the selected cohort returns an actionable error with a link that
+    clears only the sector filter while keeping the period. Nothing here
+    writes, contacts the legacy system or renders patient identity.
+    """
+    as_of = timezone.now()
+    form_values = {
+        name: (request.GET.get(name) or "").strip() for name in PERIOD_PARAM_NAMES
+    }
+    period_query = urlencode(
+        {name: value for name, value in form_values.items() if value}
+    )
+    clear_sector_url = request.path + (f"?{period_query}" if period_query else "")
+    sector_link_prefix = request.path + (
+        f"?{period_query}&" if period_query else "?"
+    )
+    context: dict[str, Any] = {
+        "page_title": "Permanência após alta médica",
+        "unknown_sector_key": UNKNOWN_SECTOR_KEY,
+        "minimum_census_sectors": MINIMUM_CENSUS_SECTORS,
+        # Only aggregated indicators reach the template; the frozen
+        # instant is shown so a later source correction stays traceable.
+        "as_of_local": timezone.localtime(as_of, BAHIA_TZ),
+        "preset_options": tuple(PRESET_LABELS.items()),
+        "grouping_options": tuple(GROUPING_LABELS.items()),
+        "form_values": form_values,
+        "selected_preset": form_values[PERIOD_PARAM] or DEFAULT_PRESET,
+        "selected_grouping": form_values[GROUPING_PARAM] or DEFAULT_GROUPING,
+        "analysis_url": request.path,
+        "clear_sector_url": clear_sector_url,
+        "sector_link_prefix": sector_link_prefix,
+    }
+
+    try:
+        selection = parse_period_selection(request.GET, as_of)
+    except PeriodSelectionError as error:
+        context["period_error"] = str(error)
+        context["period_error_field"] = error.field
+        return _render_indicators_page(request, context, status=400)
+
+    attributed = load_attributed_exits(selection.period)
+    projection = build_sector_projection(selection.period, attributed)
+    context.update(
+        {
+            "selection": selection,
+            "indicators": projection.hospital,
+            "projection": projection,
+        }
+    )
+
+    try:
+        selected_row = resolve_sector_selection(
+            projection, request.GET.get("setor", "")
+        )
+    except UnknownSectorError as error:
+        context["sector_error"] = str(error)
+        return _render_indicators_page(request, context, status=400)
+
+    comparison_period = comparison_window(selection)
+    selected_comparison = None
+    hospital_comparison = None
+    if comparison_period is not None:
+        previous = sector_projection(comparison_period)
+        selected_comparison = build_scope_comparison(
+            comparison_period, previous, selected_row
+        )
+        hospital_comparison = build_scope_comparison(
+            comparison_period, previous, projection.hospital_row
+        )
+
+    trend = build_trend(selection, attributed, selected_row)
+    context.update(
+        {
+            "selected_row": selected_row,
+            "trend": trend,
+            "trend_data": trend_chart_data(trend),
+            "comparison_period": comparison_period,
+            "selected_comparison": selected_comparison,
+            "hospital_comparison": hospital_comparison,
+        }
+    )
+    return _render_indicators_page(request, context)
+
+
+def _render_indicators_page(
+    request: HttpRequest, context: dict[str, Any], *, status: int = 200
+) -> HttpResponse:
+    """Render the dedicated page as a private, non-cacheable response."""
+    response = render(
+        request,
+        "services_portal/post_medical_discharge_indicators.html",
+        context,
+        status=status,
+    )
+    response["Cache-Control"] = "private, no-store"
+    return response
 
 
 def _moving_average(values: list[int], window: int) -> list[float | None]:

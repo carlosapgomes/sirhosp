@@ -2,7 +2,8 @@
 """Fetch the pinned browser-test assets referenced by the shell.
 
 Downloads byte-for-byte the exact CDN URLs used by ``templates/base.html``
-(Bootstrap 5.3.3, Bootstrap Icons 1.11.3, HTMX 2.0.4) plus the icon font
+(Bootstrap 5.3.3, Bootstrap Icons 1.11.3, HTMX 2.0.4), the Chart.js 4.4.0
+distribution already referenced by the chart pages, plus the icon font
 binaries referenced by the pinned icons CSS and a copy of the project
 theme CSS, into this directory. Text payloads are verified by version
 marker; font binaries carry no version marker, so they are verified by
@@ -50,6 +51,14 @@ PINNED: dict[str, tuple[str, bytes | None]] = {
     "htmx-2.0.4.js": (
         "https://unpkg.com/htmx.org@2.0.4",
         b"2.0.4",
+    ),
+    # Chart.js 4.4.0 is the version already referenced by the charts that use
+    # this CDN payload (discharge_chart, daily_event_chart, hospital_flow,
+    # reconciliation_queue). The pinned fixture serves the browser tests, so no
+    # test ever reaches the network and no chart library is stubbed.
+    "chart.js-4.4.0.umd.min.js": (
+        "https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js",
+        b"Chart.js v4.4.0",
     ),
     "bootstrap-icons.woff2": (
         "https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/fonts/bootstrap-icons.woff2",
