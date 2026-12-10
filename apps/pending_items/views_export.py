@@ -3,9 +3,9 @@
 Any authenticated user downloads every item of the shared conservative
 cut — filters and per-item ordering apply, only view mode and
 pagination are ignored. One row per item in its current state, the
-exact 23 PP-08 columns with the item/admission ids and the structured
-details, literal text cells, native date cells, no history and no
-server-side file. ``Cache-Control: private, no-store`` on every
+exact 22 PP-08 columns with the resolved length of stay and the
+structured details, literal text cells, native date cells, no history
+and no server-side file. ``Cache-Control: private, no-store`` on every
 response; GET never mutates (a count-only log line carries no clinical
 payload).
 """
@@ -80,10 +80,9 @@ def aggregate_export(request: HttpRequest) -> HttpResponse:
         )
         rows.append(
             [
-                item.pk,
-                item.admission_id,
                 occupation.prontuario,
                 occupation.patient_name,
+                occupation.length_of_stay_days,
                 occupation.setor,
                 occupation.leito,
                 first_units.get(

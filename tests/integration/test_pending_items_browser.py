@@ -773,10 +773,9 @@ class TestAggregateJourney:
 
 
 EXPECTED_EXPORT_HEADERS = [
-    "ID da pendência",
-    "ID da internação",
     "Registro",
     "Nome",
+    "Tempo de internação (dias)",
     "Unidade atual",
     "Leito",
     "Primeira unidade de internação",
@@ -841,7 +840,8 @@ S4_EXPORT_FILLERS = AGGREGATE_PER_PAGE + 1
 
 
 def _make_export_admission(
-    key: str, *, setor: str, leito: str, with_movement: bool = False
+    key: str, *, setor: str, leito: str, with_movement: bool = False,
+    tempo_internacao: int | None = None,
 ) -> Admission:
     patient = Patient.objects.create(
         patient_source_key=key,
@@ -861,6 +861,7 @@ def _make_export_admission(
         prontuario=key,
         nome=f"PACIENTE SINTETICO {key}",
         bed_status=BedStatus.OCCUPIED,
+        tempo_internacao=tempo_internacao,
     )
     if with_movement:
         _make_agg_movement(patient, "PRONTO SOCORRO", "2026-06-01")
@@ -896,17 +897,31 @@ def _export_cell(sheet, row: int, header: str):
     return sheet.cell(row=row, column=EXPORT_COLUMN[header] + 1)
 
 
-def _export_row_for(sheet, item_id: int) -> int:
+def _export_row_for(sheet, description: str) -> int:
+    """Locate a row by its unique synthetic public description marker."""
     for row in range(2, sheet.max_row + 1):
-        if _export_cell(sheet, row, "ID da pendência").value == item_id:
+        if _export_cell(sheet, row, "Descrição/observação").value == description:
             return row
-    raise AssertionError(f"item {item_id} missing from the downloaded XLSX")
+    raise AssertionError(f"item {description!r} missing from the downloaded XLSX")
 
 
-def _export_ids(sheet) -> set[int]:
-    return {
-        row[EXPORT_COLUMN["ID da pendência"]] for row in _export_rows(sheet)
-    }
+def _export_descriptions(sheet) -> list[str]:
+    return [
+        row[EXPORT_COLUMN["Descrição/observação"]] for row in _export_rows(sheet)
+    ]
+
+
+def _export_markers(sheet) -> list[tuple[str, str, str, str]]:
+    """Exact public identity tuples (registro, nome, tipo, descricao)."""
+    return [
+        (
+            row[EXPORT_COLUMN["Registro"]],
+            row[EXPORT_COLUMN["Nome"]],
+            row[EXPORT_COLUMN["Tipo"]],
+            row[EXPORT_COLUMN["Descrição/observação"]],
+        )
+        for row in _export_rows(sheet)
+    ]
 
 
 def _assert_export_sheet_usability(sheet) -> None:
@@ -931,13 +946,13 @@ def _assert_literal_cell(path: Path, value: str) -> None:
 
 @pytest.mark.django_db(transaction=True)
 class TestExportJourney:
-    """STRUCT-PEND-S4: real download of the 23-column workbook.
+    """STRUCT-PEND-S4/LOS-PEND-S2: real download of the 22-column workbook.
 
     Creates an RNM and a treatment item (plus the signature and simple
     profiles) in the same episode through the live_server forms, edits a
     scheduled date, finalizes another pending item, then downloads in
     both views with categoria/status filters and verifies the saved file
-    with openpyxl: ids, values, native date cells, literal strings,
+    with openpyxl: public markers, values, native date/length cells, literal strings,
     first unit, the complete (multi-page) selection, the empty selection
     and the sheet usability (autofilter + frozen header).
     """
@@ -1007,6 +1022,7 @@ class TestExportJourney:
             setor="UTI GERAL",
             leito="U01",
             with_movement=True,
+            tempo_internacao=12,
         )
         imagem_category = PendingItemType.objects.get(
             slug="imagem-rnm"
@@ -1085,14 +1101,16 @@ class TestExportJourney:
             EXPECTED_EXPORT_HEADERS
         )
         _assert_export_sheet_usability(full_sheet)
-        active_ids = set(
+        active_descriptions = set(
             PendingItem.objects.filter(
                 admission__in=[admission.pk, other.pk],
                 status=STATUS_ACTIVE,
-            ).values_list("pk", flat=True)
+            ).values_list("description", flat=True)
         )
-        assert _export_ids(full_sheet) == active_ids
-        assert len(active_ids) > AGGREGATE_PER_PAGE
+        exported_descriptions = _export_descriptions(full_sheet)
+        assert set(exported_descriptions) == active_descriptions
+        assert len(exported_descriptions) == len(set(exported_descriptions))
+        assert len(active_descriptions) > AGGREGATE_PER_PAGE
         _assert_literal_cell(full_path, S4_EXPORT_FORMULA_TEXT)
 
         # The by-item view paginates, so page 1 cannot show every row the
@@ -1108,11 +1126,14 @@ class TestExportJourney:
         items_full_sheet = _open_export(items_full_path)
         assert _export_rows(items_full_sheet) == _export_rows(full_sheet)
 
-        # RNM row: edited native date, unknown sedation, first unit, ids.
-        rnm_row = _export_row_for(full_sheet, rnm.pk)
-        assert _export_cell(full_sheet, rnm_row, "ID da internação").value == (
-            admission.pk
-        )
+        # RNM row: edited native date, unknown sedation, first unit, stay.
+        rnm_row = _export_row_for(full_sheet, rnm.description)
+        stay_cell = _export_cell(full_sheet, rnm_row, "Tempo de internação (dias)")
+        assert stay_cell.value == 12
+        assert stay_cell.data_type == "n"
+        assert [c.value for c in full_sheet[1]] == EXPECTED_EXPORT_HEADERS
+        assert "ID da pendência" not in EXPECTED_EXPORT_HEADERS
+        assert "ID da internação" not in EXPECTED_EXPORT_HEADERS
         assert _export_cell(full_sheet, rnm_row, "Registro").value == "0004321"
         assert _export_cell(full_sheet, rnm_row, "Registro").data_type in (
             "s",
@@ -1136,7 +1157,7 @@ class TestExportJourney:
         ).value == "PRONTO SOCORRO"
 
         # Treatment row: both civil dates native; scheduling fields empty.
-        treatment_row = _export_row_for(full_sheet, antibioticos.pk)
+        treatment_row = _export_row_for(full_sheet, antibioticos.description)
         assert _export_cell(
             full_sheet, treatment_row, "Início do tratamento"
         ).value == datetime(2026, 11, 1, 0, 0)
@@ -1149,7 +1170,7 @@ class TestExportJourney:
         )
 
         # Signature row: institutional wall clock, tz-naive instant.
-        signature_row = _export_row_for(full_sheet, sumario.pk)
+        signature_row = _export_row_for(full_sheet, sumario.description)
         signature = _export_cell(
             full_sheet, signature_row, "Assinatura do sumário em"
         )
@@ -1159,7 +1180,7 @@ class TestExportJourney:
         assert signature.value.tzinfo is None
 
         # Simple profile: every detail cell empty (never "Não").
-        formula_row = _export_row_for(full_sheet, formula_item.pk)
+        formula_row = _export_row_for(full_sheet, formula_item.description)
         for header in EXPORT_DETAIL_HEADERS:
             assert _export_cell(full_sheet, formula_row, header).value in (
                 "",
@@ -1179,7 +1200,7 @@ class TestExportJourney:
         category_path = tmp_path / "categoria.xlsx"
         category_info.value.save_as(str(category_path))
         category_sheet = _open_export(category_path)
-        assert _export_ids(category_sheet) == {rnm.pk}
+        assert _export_descriptions(category_sheet) == [rnm.description]
 
         page.select_option("#f_status", "all")
         with page.expect_navigation():
@@ -1189,9 +1210,13 @@ class TestExportJourney:
         all_path = tmp_path / "categoria-todas.xlsx"
         all_info.value.save_as(str(all_path))
         all_sheet = _open_export(all_path)
-        assert _export_ids(all_sheet) == {rnm.pk, tomografia.pk}
+        assert sorted(_export_descriptions(all_sheet)) == sorted(
+            [rnm.description, tomografia.description]
+        )
         assert _export_cell(
-            all_sheet, _export_row_for(all_sheet, tomografia.pk), "Status"
+            all_sheet,
+            _export_row_for(all_sheet, tomografia.description),
+            "Status",
         ).value == "Resolvida"
 
         # Same selection in the patient view downloads the same rows.
@@ -2637,3 +2662,157 @@ class TestLengthOfStayMultipageJourney:
         assert export_params.get("unidade") == LOS_MP_UNIT
         assert export_params.get("ordenar") == "internacao_desc"
         assert _horizontal_overflow(page) <= 1
+
+
+# --- LOS-PEND-S2: real XLSX download parity from the multipage scene ---
+LOS_MP_STAY_BY_TOKEN = {
+    f"losmp-{key.lower()}-{suffix}": stay
+    for key, _leito, stay, items in LOS_MP_ROWS
+    for suffix, _age in items
+}
+LOS_MP_REGISTRO_BY_TOKEN = {
+    f"losmp-{key.lower()}-{suffix}": key
+    for key, _leito, _stay, items in LOS_MP_ROWS
+    for suffix, _age in items
+}
+LOS_MP_ITEMS_ASC_FULL = LOS_MP_ITEMS_ASC_PAGE1 + LOS_MP_ITEMS_ASC_PAGE2
+LOS_MP_ITEMS_DESC_FULL = LOS_MP_ITEMS_DESC_PAGE1 + LOS_MP_ITEMS_DESC_PAGE2
+
+
+def _los_mp_download(page: Page, path: Path) -> list[list]:
+    with page.expect_download() as info:
+        page.click('[data-testid="aggregate-export"]')
+    info.value.save_as(str(path))
+    sheet = _open_export(path)
+    assert [cell.value for cell in sheet[1]] == EXPECTED_EXPORT_HEADERS
+    assert len(EXPECTED_EXPORT_HEADERS) == 22
+    _assert_export_sheet_usability(sheet)
+    return _export_rows(sheet)
+
+
+def _los_mp_assert_workbook(rows: list[list], expected_tokens: list[str]) -> None:
+    descriptions = [r[EXPORT_COLUMN["Descrição/observação"]] for r in rows]
+    assert descriptions == expected_tokens
+    assert len(descriptions) == len(set(descriptions))
+    assert f"losmp-{LOS_MP_DISTRACTOR_KEY.lower()}-a" not in descriptions
+    stays = [r[EXPORT_COLUMN["Tempo de internação (dias)"]] for r in rows]
+    assert stays == [LOS_MP_STAY_BY_TOKEN[t] for t in expected_tokens]
+    registros = [r[EXPORT_COLUMN["Registro"]] for r in rows]
+    assert registros == [LOS_MP_REGISTRO_BY_TOKEN[t] for t in expected_tokens]
+
+
+@pytest.mark.django_db(transaction=True)
+class TestLengthOfStayExportJourney:
+    """LOS-PEND-S2 R1-R5 runtime: real filters/order/pagination/download.
+
+    Reuses the S1 multipage scene (22 groups / 23 items). Downloads are
+    taken through the real Exportar XLSX button in both views and both
+    stay orders, after following actual pagination links, and the saved
+    bytes are opened with openpyxl.
+    """
+
+    def test_downloads_match_applied_filters_orders_and_pages(
+        self, live_server, routed_browser_page, tmp_path
+    ) -> None:
+        new_page, _served = routed_browser_page
+        _make_reader(username="los_export_reader")
+        _make_los_mp_scene()
+
+        page = new_page(accept_downloads=True)
+        _login(page, live_server.url, "los_export_reader")
+        page.goto(f"{live_server.url}/pendencias/", wait_until="domcontentloaded")
+
+        # Real form controls: unit filter + ascending stay order.
+        page.select_option("#f_unidade", LOS_MP_UNIT)
+        page.select_option("#f_ordenar", "internacao_asc")
+        with page.expect_navigation():
+            page.click('[data-testid="filters-apply"]')
+        assert _los_mp_params(page.url).get("unidade") == LOS_MP_UNIT
+        assert _los_mp_group_order(page) == LOS_MP_GROUPS_ASC_PAGE1
+
+        # Follow the actual pagination link to page 2 (patients view).
+        _los_mp_click_pagination(page, "Próxima")
+        assert _los_mp_params(page.url).get("page") == "2"
+        assert _los_mp_group_order(page) == LOS_MP_GROUPS_PAGE2_UNKNOWNS
+
+        # Download from page 2 in patients view: ALL pages, per-item order.
+        rows_asc_patients = _los_mp_download(
+            page, tmp_path / "asc-patients.xlsx"
+        )
+        _los_mp_assert_workbook(rows_asc_patients, LOS_MP_ITEMS_ASC_FULL)
+
+        # Switch to items view (actual control); download must be identical.
+        with page.expect_navigation():
+            page.click('[data-testid="view-items"]')
+        assert _los_mp_params(page.url).get("view") == "items"
+        _los_mp_click_pagination(page, "Próxima")
+        assert _los_mp_row_tokens(page) == LOS_MP_ITEMS_ASC_PAGE2
+        rows_asc_items = _los_mp_download(page, tmp_path / "asc-items.xlsx")
+        _los_mp_assert_workbook(rows_asc_items, LOS_MP_ITEMS_ASC_FULL)
+        assert rows_asc_items == rows_asc_patients
+
+        # Changed-but-not-submitted form field must not change the export:
+        # point Unidade at the distractor unit without applying, download.
+        page.select_option("#f_unidade", "UTI DISTINTA")
+        rows_pending = _los_mp_download(
+            page, tmp_path / "asc-unsubmitted.xlsx"
+        )
+        _los_mp_assert_workbook(rows_pending, LOS_MP_ITEMS_ASC_FULL)
+
+        # Restore the applied unit in the form, apply descending order.
+        page.select_option("#f_unidade", LOS_MP_UNIT)
+        page.select_option("#f_ordenar", "internacao_desc")
+        with page.expect_navigation():
+            page.click('[data-testid="filters-apply"]')
+        assert _los_mp_params(page.url).get("ordenar") == "internacao_desc"
+        assert _los_mp_row_tokens(page) == LOS_MP_ITEMS_DESC_PAGE1
+        _los_mp_click_pagination(page, "Próxima")
+        assert _los_mp_row_tokens(page) == LOS_MP_ITEMS_DESC_PAGE2
+        rows_desc_items = _los_mp_download(
+            page, tmp_path / "desc-items.xlsx"
+        )
+        _los_mp_assert_workbook(rows_desc_items, LOS_MP_ITEMS_DESC_FULL)
+
+        # Patients view exports the same per-item sequence, descending.
+        with page.expect_navigation():
+            page.click('[data-testid="view-patients"]')
+        _los_mp_click_pagination(page, "Próxima")
+        assert _los_mp_group_order(page) == LOS_MP_GROUPS_PAGE2_UNKNOWNS
+        rows_desc_patients = _los_mp_download(
+            page, tmp_path / "desc-patients.xlsx"
+        )
+        _los_mp_assert_workbook(rows_desc_patients, LOS_MP_ITEMS_DESC_FULL)
+        assert rows_desc_patients == rows_desc_items
+
+        # Valid empty filter through the real form: headers only.
+        page.select_option("#f_leito", "M99")
+        with page.expect_navigation():
+            page.click('[data-testid="filters-apply"]')
+        empty_rows = _los_mp_download(page, tmp_path / "empty.xlsx")
+        assert empty_rows == []
+
+    def test_mobile_identification_and_export_button(
+        self, live_server, routed_browser_page, tmp_path
+    ) -> None:
+        new_page, _served = routed_browser_page
+        _make_reader(username="los_export_mobile_reader")
+        _make_los_mp_scene()
+
+        page = new_page(
+            viewport={"width": 390, "height": 844}, accept_downloads=True
+        )
+        _login(page, live_server.url, "los_export_mobile_reader")
+        page.goto(
+            f"{live_server.url}/pendencias/?view=items"
+            "&unidade=CLINICA%20MEDICA&ordenar=internacao_asc",
+            wait_until="domcontentloaded",
+        )
+        content = page.content()
+        assert "P_LOS_MPA13" in content
+        assert "Tempo de internação: 0 dias" in content
+        export_button = page.locator('[data-testid="aggregate-export"]')
+        assert export_button.is_visible()
+        assert export_button.is_enabled()
+        assert _horizontal_overflow(page) <= 1
+        rows = _los_mp_download(page, tmp_path / "mobile-asc.xlsx")
+        _los_mp_assert_workbook(rows, LOS_MP_ITEMS_ASC_FULL)

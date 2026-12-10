@@ -1,8 +1,8 @@
 """PEND-S4/STRUCT-PEND-S4: pending-items XLSX workbook unit tests.
 
-Contract: PP-08 / design D7. The workbook has the exact 23 columns, one
+Contract: PP-08 / design D7 (LOS-PEND-S2 D4). The workbook has the exact 22 columns, one
 row per pending item in its current state, native date/datetime cells
-for dates and instants, native numeric ids, literal text cells by TYPE
+for dates and instants, the native integer length-of-stay cell, literal text cells by TYPE
 (``data_type`` in ``s``/``inlineStr``, never formula) and a usable
 sheet (autofilter over every column, first row frozen). Pure checks, no
 database. All fixtures are synthetic.
@@ -36,10 +36,9 @@ TZ = ZoneInfo("America/Bahia")
 UTC = ZoneInfo("UTC")
 
 EXPECTED_HEADERS = [
-    "ID da pendência",
-    "ID da internação",
     "Registro",
     "Nome",
+    "Tempo de internação (dias)",
     "Unidade atual",
     "Leito",
     "Primeira unidade de internação",
@@ -89,7 +88,7 @@ def _assert_literal(cell) -> None:
 class TestExportHeaders:
     def test_headers_match_pp08_exact_order(self) -> None:
         assert list(EXPORT_HEADERS) == EXPECTED_HEADERS
-        assert len(EXPORT_HEADERS) == 23
+        assert len(EXPORT_HEADERS) == 22
 
     def test_mime_constant(self) -> None:
         assert XLSX_MIME == (
@@ -101,7 +100,7 @@ class TestExportHeaders:
         assert ws is not None
         assert [cell.value for cell in ws[1]] == EXPECTED_HEADERS
         assert ws.max_row == 1
-        assert ws.max_column == 23
+        assert ws.max_column == 22
 
 
 class TestLiteralTextCells:
@@ -171,16 +170,20 @@ class TestNativeCellTypes:
         assert cell.value == datetime(2026, 11, 12, 9, 30)
         assert cell.value.tzinfo is None
 
-    def test_identifier_cells_stay_numeric(self) -> None:
-        row = _blank_row()
-        row[_column("ID da pendência") - 1] = 42
-        row[_column("ID da internação") - 1] = 7
-        ws = _reopen(build_pending_items_workbook([row]))
+    def test_length_of_stay_cells_stay_native_integers_or_blank(self) -> None:
+        known = _blank_row()
+        known[_column("Tempo de internação (dias)") - 1] = 0
+        unknown = _blank_row()
+        unknown[_column("Tempo de internação (dias)") - 1] = None
+        ws = _reopen(build_pending_items_workbook([known, unknown]))
         assert ws is not None
-        assert _cell(ws, 2, "ID da pendência").value == 42
-        assert _cell(ws, 2, "ID da internação").value == 7
-        for header in ("ID da pendência", "ID da internação"):
-            assert _cell(ws, 2, header).data_type == "n"
+        known_cell = _cell(ws, 2, "Tempo de internação (dias)")
+        assert known_cell.value == 0
+        assert known_cell.data_type == "n"
+        unknown_cell = _cell(ws, 3, "Tempo de internação (dias)")
+        assert unknown_cell.value in ("", None)
+        assert "ID da pendência" not in EXPECTED_HEADERS
+        assert "ID da internação" not in EXPECTED_HEADERS
 
     def test_leading_zero_registration_stays_text(self) -> None:
         row = _blank_row()
