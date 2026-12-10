@@ -122,6 +122,7 @@ def _item_row(
         "esp_sigla": sigla,
         "esp_nome": nome,
         "first_unit": first_units.get(occ.admission_id, FIRST_UNIT_UNKNOWN),
+        "length_of_stay_days": occ.length_of_stay_days,
         "open_days": open_duration(item, now).total_seconds() / 86400,
         "can_edit": member and item.status == STATUS_ACTIVE,
         "admission_url": reverse(
@@ -165,6 +166,7 @@ def _group_card(
         "esp_sigla": sigla,
         "esp_nome": nome,
         "first_unit": first_units.get(occ.admission_id, FIRST_UNIT_UNKNOWN),
+        "length_of_stay_days": occ.length_of_stay_days,
         "entry": group.items[0].admission.admission_date,
         "admission_url": reverse(
             "pending_items:admission_items", args=[occ.admission_id]
@@ -201,7 +203,7 @@ def _filter_hint(
 def aggregate(request: HttpRequest) -> HttpResponse:
     """Hospital-wide panel: indicators plus two views over one cut."""
     now = timezone.now()
-    cut = resolve_current_cut()
+    cut = resolve_current_cut(now=now)
     filters, filter_error = parse_aggregate_filters(request.GET)
     if filter_error is None:
         items = apply_time_bounds(

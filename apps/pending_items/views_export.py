@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 def aggregate_export(request: HttpRequest) -> HttpResponse:
     """Download the filtered cut as XLSX, ignoring mode and page."""
     now = timezone.now()
-    cut = resolve_current_cut()
+    cut = resolve_current_cut(now=now)
     filters, filter_error = parse_aggregate_filters(request.GET)
     if filter_error is None:
         items = apply_time_bounds(

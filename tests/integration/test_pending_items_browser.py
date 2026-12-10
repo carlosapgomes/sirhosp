@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import openpyxl
@@ -2178,4 +2179,461 @@ class TestCategorizedAggregateJourney:
             state="hidden",
             timeout=15000,
         )
+        assert _horizontal_overflow(page) <= 1
+
+
+LOS_BROWSER_ROWS = [
+    ("P_LOS_B100", "L01", 100),
+    ("P_LOS_B2", "L02", 2),
+    ("P_LOS_BN", "L03", None),
+    ("P_LOS_B10", "L04", 10),
+    ("P_LOS_B0", "L05", 0),
+    ("P_LOS_B1", "L06", 1),
+]
+
+
+def _make_los_browser_scene() -> dict[str, Admission]:
+    _ensure_bootstrap()
+    admissions: dict[str, Admission] = {}
+    for key, leito, tempo in LOS_BROWSER_ROWS:
+        patient = Patient.objects.create(
+            patient_source_key=key,
+            source_system="tasy",
+            name=f"PACIENTE SINTETICO {key}",
+        )
+        admission = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key=f"ADM_{key}",
+            admission_date=None,
+        )
+        CensusSnapshot.objects.create(
+            captured_at=_dt("2026-06-10T08:00:00"),
+            setor="CLINICA MEDICA",
+            leito=leito,
+            prontuario=key,
+            nome=f"PACIENTE SINTETICO {key}",
+            bed_status=BedStatus.OCCUPIED,
+            tempo_internacao=tempo,
+        )
+        _make_agg_item(admission, f"los-{key.lower()}", age_days=1)
+        admissions[key] = admission
+    return admissions
+
+
+def _visible_group_prontuarios(page: Page) -> list[str]:
+    return page.evaluate(
+        """() => Array.from(document.querySelectorAll(
+            '[data-testid^="patient-group-"]'))
+          .map(el => el.textContent)"""
+    )  # type: ignore[return-value]
+
+
+@pytest.mark.django_db(transaction=True)
+class TestLengthOfStayJourney:
+    """LOS-PEND-S1 R2/R3/R4: real browser sorting, modes and mobile."""
+
+    def _group_order(self, page: Page) -> list[str]:
+        keys = [key for key, _leito, _tempo in LOS_BROWSER_ROWS]
+        texts = _visible_group_prontuarios(page)
+        order: list[str] = []
+        for text in texts:
+            order.append(next(key for key in keys if key in text))
+        return order
+
+    def _row_prontuario_order(self, page: Page) -> list[str]:
+        row_texts = page.locator('[data-testid^="pending-row-"]').all_inner_texts()
+        keys = [key for key, _leito, _tempo in LOS_BROWSER_ROWS]
+        return [next(key for key in keys if key in text) for text in row_texts]
+
+    def test_desktop_sort_display_mode_switch_and_export_link(
+        self, live_server, routed_browser_page
+    ) -> None:
+        new_page, _served = routed_browser_page
+        _make_reader(username="los_browser_reader")
+        _make_los_browser_scene()
+
+        page = new_page()
+        _login(page, live_server.url, "los_browser_reader")
+        page.goto(
+            f"{live_server.url}/pendencias/?ordenar=internacao_asc",
+            wait_until="domcontentloaded",
+        )
+        content = page.content()
+        assert "Tempo de internação: 0 dias" in content
+        assert "Tempo de internação: 1 dia" in content
+        assert "Tempo de internação: 2 dias" in content
+        assert "Tempo de internação: 10 dias" in content
+        assert "Tempo de internação: 100 dias" in content
+        assert "Tempo de internação: Não informado" in content
+        assert page.locator("#f_ordenar").input_value() == "internacao_asc"
+        assert self._group_order(page) == [
+            "P_LOS_B0", "P_LOS_B1", "P_LOS_B2",
+            "P_LOS_B10", "P_LOS_B100", "P_LOS_BN",
+        ]
+
+        page.select_option("#f_ordenar", "internacao_desc")
+        with page.expect_navigation():
+            page.click('[data-testid="filters-apply"]')
+        assert "ordenar=internacao_desc" in page.url
+        assert self._group_order(page) == [
+            "P_LOS_B100", "P_LOS_B10", "P_LOS_B2",
+            "P_LOS_B1", "P_LOS_B0", "P_LOS_BN",
+        ]
+
+        with page.expect_navigation():
+            page.click('[data-testid="view-items"]')
+        assert "view=items" in page.url
+        assert "ordenar=internacao_desc" in page.url
+        items_content = page.content()
+        assert "Tempo de internação: 100 dias" in items_content
+        assert "Tempo de internação: Não informado" in items_content
+        assert self._row_prontuario_order(page) == [
+            "P_LOS_B100", "P_LOS_B10", "P_LOS_B2",
+            "P_LOS_B1", "P_LOS_B0", "P_LOS_BN",
+        ]
+
+        export_href = page.locator('[data-testid="aggregate-export"]').get_attribute("href")
+        assert export_href is not None
+        assert "ordenar=internacao_desc" in export_href
+
+        with page.expect_navigation():
+            page.click('[data-testid="view-patients"]')
+        assert "ordenar=internacao_desc" in page.url
+        assert self._group_order(page)[0] == "P_LOS_B100"
+        assert _horizontal_overflow(page) <= 1
+
+    def test_mobile_sort_and_display_without_global_overflow(
+        self, live_server, routed_browser_page
+    ) -> None:
+        new_page, _served = routed_browser_page
+        _make_reader(username="los_browser_mobile")
+        _make_los_browser_scene()
+
+        page = new_page(viewport={"width": 390, "height": 844})
+        _login(page, live_server.url, "los_browser_mobile")
+        page.goto(
+            f"{live_server.url}/pendencias/?view=items&ordenar=internacao_asc",
+            wait_until="domcontentloaded",
+        )
+        content = page.content()
+        assert "Tempo de internação: 0 dias" in content
+        assert "Tempo de internação: 1 dia" in content
+        assert "Tempo de internação: Não informado" in content
+        assert self._row_prontuario_order(page) == [
+            "P_LOS_B0", "P_LOS_B1", "P_LOS_B2",
+            "P_LOS_B10", "P_LOS_B100", "P_LOS_BN",
+        ]
+        with page.expect_navigation():
+            page.click('[data-testid="view-patients"]')
+        assert "ordenar=internacao_asc" in page.url
+        assert "Tempo de internação: 100 dias" in page.content()
+        assert _horizontal_overflow(page) <= 1
+
+
+# --- LOS-PEND-S1 fix-1: multipage browser proof (review-1 P1, R3/R4) ---
+# 22 matching groups / 23 matching items (> AGGREGATE_PER_PAGE=20 in both
+# views), one patient with two matching items, ties (0/2/10 days), two
+# unknown stays, and one filtered-out distractor in another unit. Leitos
+# run counter to stay order so the default (unit/bed/patient) tie-break is
+# observable and differs from both stay orderings.
+LOS_MP_UNIT = "CLINICA MEDICA"
+LOS_MP_DISTRACTOR_KEY = "P_LOS_MPDIST"
+LOS_MP_ROWS: list[tuple[str, str, int | None, tuple[tuple[str, int], ...]]] = [
+    ("P_LOS_MPA00", "M21", 50, (("a", 1),)),
+    ("P_LOS_MPA01", "M20", 0, (("a", 1),)),
+    ("P_LOS_MPA02", "M19", None, (("a", 1),)),
+    ("P_LOS_MPA03", "M18", 10, (("a", 1),)),
+    ("P_LOS_MPA04", "M17", 2, (("a", 1),)),
+    ("P_LOS_MPA05", "M16", 100, (("a", 1),)),
+    ("P_LOS_MPA06", "M15", 1, (("a", 1),)),
+    ("P_LOS_MPA07", "M14", None, (("a", 1),)),
+    ("P_LOS_MPA08", "M13", 2, (("a", 1),)),
+    ("P_LOS_MPA09", "M12", 30, (("a", 3), ("b", 1))),
+    ("P_LOS_MPA10", "M11", 5, (("a", 1),)),
+    ("P_LOS_MPA11", "M10", 10, (("a", 1),)),
+    ("P_LOS_MPA12", "M09", 7, (("a", 1),)),
+    ("P_LOS_MPA13", "M08", 0, (("a", 1),)),
+    ("P_LOS_MPA14", "M07", 20, (("a", 1),)),
+    ("P_LOS_MPA15", "M06", 3, (("a", 1),)),
+    ("P_LOS_MPA16", "M05", 90, (("a", 1),)),
+    ("P_LOS_MPA17", "M04", 12, (("a", 1),)),
+    ("P_LOS_MPA18", "M03", 15, (("a", 1),)),
+    ("P_LOS_MPA19", "M02", 40, (("a", 1),)),
+    ("P_LOS_MPA20", "M01", 60, (("a", 1),)),
+    ("P_LOS_MPA21", "M00", 70, (("a", 1),)),
+]
+LOS_MP_KEYS = [key for key, _leito, _stay, _items in LOS_MP_ROWS]
+LOS_MP_ITEM_TOKENS = [
+    f"losmp-{key.lower()}-{suffix}"
+    for key, _leito, _stay, items in LOS_MP_ROWS
+    for suffix, _age in items
+]
+
+# Exact expected sequences derived from the fixture table above under the
+# approved rule: numeric stay order, unknowns last in both directions,
+# ties keep default unit/bed/patient order (beds M00..M21), and within the
+# two-item patient the earlier-created item ("a", 3 days old) precedes "b".
+LOS_MP_GROUPS_ASC_PAGE1 = [
+    "P_LOS_MPA13", "P_LOS_MPA01", "P_LOS_MPA06", "P_LOS_MPA08",
+    "P_LOS_MPA04", "P_LOS_MPA15", "P_LOS_MPA10", "P_LOS_MPA12",
+    "P_LOS_MPA11", "P_LOS_MPA03", "P_LOS_MPA17", "P_LOS_MPA18",
+    "P_LOS_MPA14", "P_LOS_MPA09", "P_LOS_MPA19", "P_LOS_MPA00",
+    "P_LOS_MPA20", "P_LOS_MPA21", "P_LOS_MPA16", "P_LOS_MPA05",
+]
+LOS_MP_GROUPS_PAGE2_UNKNOWNS = ["P_LOS_MPA07", "P_LOS_MPA02"]
+LOS_MP_GROUPS_DESC_PAGE1 = [
+    "P_LOS_MPA05", "P_LOS_MPA16", "P_LOS_MPA21", "P_LOS_MPA20",
+    "P_LOS_MPA00", "P_LOS_MPA19", "P_LOS_MPA09", "P_LOS_MPA14",
+    "P_LOS_MPA18", "P_LOS_MPA17", "P_LOS_MPA11", "P_LOS_MPA03",
+    "P_LOS_MPA12", "P_LOS_MPA10", "P_LOS_MPA15", "P_LOS_MPA08",
+    "P_LOS_MPA04", "P_LOS_MPA06", "P_LOS_MPA13", "P_LOS_MPA01",
+]
+LOS_MP_ITEMS_ASC_PAGE1 = [
+    "losmp-p_los_mpa13-a", "losmp-p_los_mpa01-a", "losmp-p_los_mpa06-a",
+    "losmp-p_los_mpa08-a", "losmp-p_los_mpa04-a", "losmp-p_los_mpa15-a",
+    "losmp-p_los_mpa10-a", "losmp-p_los_mpa12-a", "losmp-p_los_mpa11-a",
+    "losmp-p_los_mpa03-a", "losmp-p_los_mpa17-a", "losmp-p_los_mpa18-a",
+    "losmp-p_los_mpa14-a", "losmp-p_los_mpa09-a", "losmp-p_los_mpa09-b",
+    "losmp-p_los_mpa19-a", "losmp-p_los_mpa00-a", "losmp-p_los_mpa20-a",
+    "losmp-p_los_mpa21-a", "losmp-p_los_mpa16-a",
+]
+LOS_MP_ITEMS_ASC_PAGE2 = [
+    "losmp-p_los_mpa05-a", "losmp-p_los_mpa07-a", "losmp-p_los_mpa02-a",
+]
+LOS_MP_ITEMS_DESC_PAGE1 = [
+    "losmp-p_los_mpa05-a", "losmp-p_los_mpa16-a", "losmp-p_los_mpa21-a",
+    "losmp-p_los_mpa20-a", "losmp-p_los_mpa00-a", "losmp-p_los_mpa19-a",
+    "losmp-p_los_mpa09-a", "losmp-p_los_mpa09-b", "losmp-p_los_mpa14-a",
+    "losmp-p_los_mpa18-a", "losmp-p_los_mpa17-a", "losmp-p_los_mpa11-a",
+    "losmp-p_los_mpa03-a", "losmp-p_los_mpa12-a", "losmp-p_los_mpa10-a",
+    "losmp-p_los_mpa15-a", "losmp-p_los_mpa08-a", "losmp-p_los_mpa04-a",
+    "losmp-p_los_mpa06-a", "losmp-p_los_mpa13-a",
+]
+LOS_MP_ITEMS_DESC_PAGE2 = [
+    "losmp-p_los_mpa01-a", "losmp-p_los_mpa07-a", "losmp-p_los_mpa02-a",
+]
+
+
+def _make_los_mp_scene() -> None:
+    _ensure_bootstrap()
+    rows = [(key, leito, LOS_MP_UNIT, stay, items) for key, leito, stay, items in LOS_MP_ROWS]
+    rows.append(
+        (LOS_MP_DISTRACTOR_KEY, "M99", "UTI DISTINTA", 0, (("a", 1),))
+    )
+    for key, leito, setor, tempo, items in rows:
+        patient = Patient.objects.create(
+            patient_source_key=key,
+            source_system="tasy",
+            name=f"PACIENTE SINTETICO {key}",
+        )
+        admission = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key=f"ADM_{key}",
+            admission_date=None,
+        )
+        CensusSnapshot.objects.create(
+            captured_at=_dt("2026-06-10T08:00:00"),
+            setor=setor,
+            leito=leito,
+            prontuario=key,
+            nome=f"PACIENTE SINTETICO {key}",
+            bed_status=BedStatus.OCCUPIED,
+            tempo_internacao=tempo,
+        )
+        for suffix, age_days in items:
+            _make_agg_item(
+                admission, f"losmp-{key.lower()}-{suffix}", age_days=age_days
+            )
+
+
+def _los_mp_params(url: str) -> dict[str, str]:
+    return {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+
+
+def _los_mp_group_order(page: Page) -> list[str]:
+    keys = LOS_MP_KEYS + [LOS_MP_DISTRACTOR_KEY]
+    order = []
+    for text in _visible_group_prontuarios(page):
+        order.append(next(key for key in keys if key in text))
+    return order
+
+
+def _los_mp_item_tokens_in(texts: list[str]) -> list[str]:
+    tokens = LOS_MP_ITEM_TOKENS + [f"losmp-{LOS_MP_DISTRACTOR_KEY.lower()}-a"]
+    return [next(token for token in tokens if token in text.lower()) for text in texts]
+
+
+def _los_mp_row_tokens(page: Page) -> list[str]:
+    return _los_mp_item_tokens_in(
+        page.locator('[data-testid^="pending-row-"]').all_inner_texts()
+    )
+
+
+def _los_mp_click_pagination(page: Page, name: str) -> None:
+    with page.expect_navigation():
+        page.locator('[data-testid="pagination"] a.page-link').filter(
+            has_text=name
+        ).click()
+
+
+def _los_mp_assert_selection(page: Page, *, unidade: str, ordenar: str) -> None:
+    assert page.locator("#f_unidade").input_value() == unidade
+    assert page.locator("#f_ordenar").input_value() == ordenar
+    assert LOS_MP_DISTRACTOR_KEY not in page.content()
+
+
+@pytest.mark.django_db(transaction=True)
+class TestLengthOfStayMultipageJourney:
+    """Fix-1 P1 closure: filter + both stay orders through real controls,
+    actual pagination links, and actual mode switches, across pages."""
+
+    def test_filter_both_orders_pagination_and_mode_switches(
+        self, live_server, routed_browser_page
+    ) -> None:
+        new_page, _served = routed_browser_page
+        _make_reader(username="los_mp_browser_reader")
+        _make_los_mp_scene()
+        # Fixture premise: both views exceed one page before filtering.
+        assert len(LOS_MP_ROWS) > AGGREGATE_PER_PAGE
+        assert len(LOS_MP_ITEM_TOKENS) > AGGREGATE_PER_PAGE
+
+        page = new_page()
+        _login(page, live_server.url, "los_mp_browser_reader")
+        page.goto(f"{live_server.url}/pendencias/", wait_until="domcontentloaded")
+
+        # Real filter + ascending order applied through the form controls.
+        page.select_option("#f_unidade", LOS_MP_UNIT)
+        page.select_option("#f_ordenar", "internacao_asc")
+        with page.expect_navigation():
+            page.click('[data-testid="filters-apply"]')
+        params = _los_mp_params(page.url)
+        assert params.get("unidade") == LOS_MP_UNIT
+        assert params.get("ordenar") == "internacao_asc"
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_asc")
+        content = page.content()
+        assert "Tempo de internação: 0 dias" in content
+        assert "Tempo de internação: 1 dia" in content
+        groups_p1 = _los_mp_group_order(page)
+        assert len(groups_p1) == AGGREGATE_PER_PAGE
+        assert groups_p1 == LOS_MP_GROUPS_ASC_PAGE1
+
+        # Actual pagination link preserves filter + order onto page 2.
+        next_href = (
+            page.locator('[data-testid="pagination"] a.page-link')
+            .filter(has_text="Próxima")
+            .get_attribute("href")
+        )
+        assert next_href is not None
+        href_params = _los_mp_params(next_href)
+        assert href_params.get("unidade") == LOS_MP_UNIT
+        assert href_params.get("ordenar") == "internacao_asc"
+        _los_mp_click_pagination(page, "Próxima")
+        params = _los_mp_params(page.url)
+        assert params.get("page") == "2"
+        assert params.get("unidade") == LOS_MP_UNIT
+        assert params.get("ordenar") == "internacao_asc"
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_asc")
+        assert "Tempo de internação: Não informado" in page.content()
+        assert _los_mp_group_order(page) == LOS_MP_GROUPS_PAGE2_UNKNOWNS
+
+        # Back to page 1 through the actual "Anterior" link.
+        _los_mp_click_pagination(page, "Anterior")
+        assert _los_mp_params(page.url).get("page") == "1"
+        assert _los_mp_group_order(page) == LOS_MP_GROUPS_ASC_PAGE1
+
+        # Actual mode switch to items: filter + order preserved, page reset.
+        with page.expect_navigation():
+            page.click('[data-testid="view-items"]')
+        params = _los_mp_params(page.url)
+        assert params.get("view") == "items"
+        assert params.get("unidade") == LOS_MP_UNIT
+        assert params.get("ordenar") == "internacao_asc"
+        assert params.get("page") in (None, "1")
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_asc")
+        items_p1 = _los_mp_row_tokens(page)
+        assert len(items_p1) == AGGREGATE_PER_PAGE
+        assert items_p1 == LOS_MP_ITEMS_ASC_PAGE1
+        assert items_p1[0] == "losmp-p_los_mpa13-a"
+        assert items_p1[-1] == "losmp-p_los_mpa16-a"
+        # The two-item patient keeps both items together, creation order.
+        idx = items_p1.index("losmp-p_los_mpa09-a")
+        assert items_p1[idx + 1] == "losmp-p_los_mpa09-b"
+
+        # Item page boundary is non-vacuous: 100-day item is on page 2,
+        # followed by both unknowns, reached via the actual link.
+        _los_mp_click_pagination(page, "Próxima")
+        params = _los_mp_params(page.url)
+        assert params.get("page") == "2"
+        assert params.get("unidade") == LOS_MP_UNIT
+        assert params.get("ordenar") == "internacao_asc"
+        assert params.get("view") == "items"
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_asc")
+        assert _los_mp_row_tokens(page) == LOS_MP_ITEMS_ASC_PAGE2
+        assert "Tempo de internação: 100 dias" in page.content()
+        assert "Tempo de internação: Não informado" in page.content()
+
+        # Descending order applied through the form (unit filter survives
+        # submission because its selected value rides the real form).
+        page.select_option("#f_ordenar", "internacao_desc")
+        with page.expect_navigation():
+            page.click('[data-testid="filters-apply"]')
+        params = _los_mp_params(page.url)
+        assert params.get("unidade") == LOS_MP_UNIT
+        assert params.get("ordenar") == "internacao_desc"
+        assert params.get("view") == "items"
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_desc")
+        items_desc_p1 = _los_mp_row_tokens(page)
+        assert len(items_desc_p1) == AGGREGATE_PER_PAGE
+        assert items_desc_p1 == LOS_MP_ITEMS_DESC_PAGE1
+        assert items_desc_p1[0] == "losmp-p_los_mpa05-a"
+        assert items_desc_p1[-1] == "losmp-p_los_mpa13-a"
+
+        _los_mp_click_pagination(page, "Próxima")
+        params = _los_mp_params(page.url)
+        assert params.get("page") == "2"
+        assert params.get("ordenar") == "internacao_desc"
+        assert params.get("unidade") == LOS_MP_UNIT
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_desc")
+        assert _los_mp_row_tokens(page) == LOS_MP_ITEMS_DESC_PAGE2
+
+        # Actual switch back to patients: descending groups across pages,
+        # two-item group intact and internally in creation order.
+        with page.expect_navigation():
+            page.click('[data-testid="view-patients"]')
+        params = _los_mp_params(page.url)
+        assert params.get("view") == "patients"
+        assert params.get("unidade") == LOS_MP_UNIT
+        assert params.get("ordenar") == "internacao_desc"
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_desc")
+        groups_desc_p1 = _los_mp_group_order(page)
+        assert len(groups_desc_p1) == AGGREGATE_PER_PAGE
+        assert groups_desc_p1 == LOS_MP_GROUPS_DESC_PAGE1
+        section = page.locator('[data-testid^="patient-group-"]').filter(
+            has_text="P_LOS_MPA09"
+        )
+        section_tokens = _los_mp_item_tokens_in(
+            section.locator('[data-testid^="pending-row-"]').all_inner_texts()
+        )
+        assert section_tokens == [
+            "losmp-p_los_mpa09-a",
+            "losmp-p_los_mpa09-b",
+        ]
+
+        _los_mp_click_pagination(page, "Próxima")
+        params = _los_mp_params(page.url)
+        assert params.get("page") == "2"
+        assert params.get("ordenar") == "internacao_desc"
+        assert params.get("unidade") == LOS_MP_UNIT
+        _los_mp_assert_selection(page, unidade=LOS_MP_UNIT, ordenar="internacao_desc")
+        assert _los_mp_group_order(page) == LOS_MP_GROUPS_PAGE2_UNKNOWNS
+
+        export_href = page.locator(
+            '[data-testid="aggregate-export"]'
+        ).get_attribute("href")
+        assert export_href is not None
+        export_params = _los_mp_params(export_href)
+        assert export_params.get("unidade") == LOS_MP_UNIT
+        assert export_params.get("ordenar") == "internacao_desc"
         assert _horizontal_overflow(page) <= 1

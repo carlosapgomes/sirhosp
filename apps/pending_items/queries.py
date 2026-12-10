@@ -50,6 +50,8 @@ VIEW_ITEMS = "items"
 ORDER_DEFAULT = ""
 ORDER_TIME_ASC = "tempo_asc"
 ORDER_TIME_DESC = "tempo_desc"
+ORDER_LOS_ASC = "internacao_asc"
+ORDER_LOS_DESC = "internacao_desc"
 
 AGGREGATE_PER_PAGE = 20
 """Rows per aggregate page: patient groups in patients view, items else."""
@@ -67,6 +69,8 @@ class CurrentOccupation:
     leito: str
     especialidade: str
     census_name: str
+    length_of_stay_days: int | None = None
+    """Days of stay for this occupation; None means unknown, never zero."""
 
 
 @dataclass(frozen=True)
@@ -234,7 +238,30 @@ def resolve_patient_detail(source_key: str) -> PatientCutDetail:
     return PatientCutDetail(True, cells, identity_rows, open_ids)
 
 
-def resolve_current_cut() -> CurrentCut:
+def resolve_length_of_stay_days(
+    census_days: int | None,
+    admission_date: datetime | None,
+    now: datetime,
+) -> int | None:
+    """One length of stay per occupation (PP-11/D1), or None if unknown.
+
+    A non-negative census value from the current photo always wins (zero
+    included); otherwise fall back to the local civil-date difference
+    between ``now`` and the canonical admission. Missing or future local
+    admission dates yield None, never zero or a negative duration.
+    """
+    if census_days is not None and census_days >= 0:
+        return census_days
+    if admission_date is None:
+        return None
+    days = (
+        timezone.localtime(now).date()
+        - timezone.localtime(admission_date).date()
+    ).days
+    return days if days >= 0 else None
+
+
+def resolve_current_cut(now: datetime | None = None) -> CurrentCut:
     """Map the latest occupied photo to current admissions, conservatively.
 
     Shared classification with the write eligibility (design D3): excludes
@@ -242,25 +269,30 @@ def resolve_current_cut() -> CurrentCut:
     exactly one canonical open admission — the latter covers both residual
     presence after a confirmed exit and two open candidates. Equivalent
     repetitions of one (setor, leito) cell count once, using the earliest row
-    for display. Never invents patients or links.
+    for display. Never invents patients or links. ``now`` is the single
+    reference instant for every length-of-stay fallback in the cut.
     """
+    reference = now if now is not None else timezone.now()
     latest = latest_captured_at()
     if latest is None:
         return CurrentCut(captured_at=None, occupations={})
     beds: dict[str, set[tuple[str, str]]] = {}
-    first_cell: dict[tuple[str, str, str], tuple[str, str]] = {}
+    first_cell: dict[tuple[str, str, str], tuple[str, str, int | None]] = {}
     rows = (
         CensusSnapshot.objects.filter(
             captured_at=latest, bed_status=BedStatus.OCCUPIED
         )
         .exclude(prontuario="")
         .order_by("pk")
-        .values_list("prontuario", "setor", "leito", "especialidade", "nome")
+        .values_list(
+            "prontuario", "setor", "leito", "especialidade", "nome",
+            "tempo_internacao",
+        )
     )
-    for prontuario, setor, leito, especialidade, nome in rows:
+    for prontuario, setor, leito, especialidade, nome, tempo in rows:
         beds.setdefault(prontuario, set()).add((setor, leito))
         first_cell.setdefault(
-            (prontuario, setor, leito), (especialidade, nome)
+            (prontuario, setor, leito), (especialidade, nome, tempo)
         )
     single = {key: cells for key, cells in beds.items() if len(cells) == 1}
     if not single:
@@ -274,21 +306,24 @@ def resolve_current_cut() -> CurrentCut:
     if not identified:
         return CurrentCut(captured_at=latest, occupations={})
     patient_ids = [rows[0][0] for rows in identified.values()]
-    open_by_patient: dict[int, list[int]] = {pid: [] for pid in patient_ids}
-    for pid, aid in (
+    open_by_patient: dict[int, list[tuple[int, datetime | None]]] = {
+        pid: [] for pid in patient_ids
+    }
+    for pid, aid, admitted_at in (
         Admission.objects.filter(
             patient_id__in=patient_ids, discharge_date__isnull=True
         )
         .order_by("pk")
-        .values_list("patient_id", "pk")
+        .values_list("patient_id", "pk", "admission_date")
     ):
-        open_by_patient[pid].append(aid)
+        open_by_patient[pid].append((aid, admitted_at))
     occupations: dict[int, CurrentOccupation] = {}
     for key, identity_rows in identified.items():
+        open_rows = open_by_patient.get(identity_rows[0][0], [])
         outcome = classify_patient(
             cells=single[key],
             identity_rows=identity_rows,
-            open_ids=open_by_patient.get(identity_rows[0][0], []),
+            open_ids=[aid for aid, _admitted_at in open_rows],
         )
         if outcome.status != CUT_OK:
             continue
@@ -296,8 +331,12 @@ def resolve_current_cut() -> CurrentCut:
         assert outcome.patient_id is not None
         assert outcome.occupation is not None
         setor, leito = outcome.occupation
-        especialidade, census_name = first_cell[(key, setor, leito)]
+        especialidade, census_name, census_days = first_cell[(key, setor, leito)]
         _pid, patient_name = identity_rows[0]
+        admitted_at = next(
+            admitted for aid, admitted in open_rows
+            if aid == outcome.open_admission_id
+        )
         occupations[outcome.open_admission_id] = CurrentOccupation(
             admission_id=outcome.open_admission_id,
             patient_id=outcome.patient_id,
@@ -307,6 +346,9 @@ def resolve_current_cut() -> CurrentCut:
             leito=leito,
             especialidade=especialidade,
             census_name=census_name,
+            length_of_stay_days=resolve_length_of_stay_days(
+                census_days, admitted_at, reference
+            ),
         )
     return CurrentCut(captured_at=latest, occupations=occupations)
 
@@ -350,7 +392,10 @@ def parse_aggregate_filters(params: QueryDict) -> tuple[AggregateFilters, str | 
     if status not in (STATUS_ACTIVE, *FINAL_STATUSES, STATUS_ALL):
         status = STATUS_ACTIVE
     ordering = (params.get("ordenar") or "").strip()
-    if ordering not in (ORDER_DEFAULT, ORDER_TIME_ASC, ORDER_TIME_DESC):
+    if ordering not in (
+        ORDER_DEFAULT, ORDER_TIME_ASC, ORDER_TIME_DESC,
+        ORDER_LOS_ASC, ORDER_LOS_DESC,
+    ):
         ordering = ORDER_DEFAULT
     item_type_id, type_void = _parse_optional_id(params.get("tipo"))
     category_id, category_void = _parse_optional_id(params.get("categoria"))
@@ -487,18 +532,40 @@ def _default_item_key(
     )
 
 
+def _known_los_days(days: int | None) -> int:
+    """Stay key for an already-filtered known duration."""
+    assert days is not None
+    return days
+
+
 def sort_aggregate_items(
     items: list[PendingItem],
     cut: CurrentCut,
     filters: AggregateFilters,
     now: datetime,
 ) -> list[PendingItem]:
-    """Stable ordering: unit/bed/patient/creation, or exact open time."""
+    """Stable ordering: unit/bed/patient/creation, open time, or stay."""
     ordered = sorted(items, key=lambda item: _default_item_key(item, cut.occupations))
     if filters.ordering == ORDER_TIME_ASC:
         ordered.sort(key=lambda item: open_duration(item, now))
     elif filters.ordering == ORDER_TIME_DESC:
         ordered.sort(key=lambda item: open_duration(item, now), reverse=True)
+    elif filters.ordering in (ORDER_LOS_ASC, ORDER_LOS_DESC):
+        known = [
+            item for item in ordered
+            if cut.occupations[item.admission_id].length_of_stay_days is not None
+        ]
+        unknown = [
+            item for item in ordered
+            if cut.occupations[item.admission_id].length_of_stay_days is None
+        ]
+        known.sort(
+            key=lambda item: _known_los_days(
+                cut.occupations[item.admission_id].length_of_stay_days
+            ),
+            reverse=filters.ordering == ORDER_LOS_DESC,
+        )
+        ordered = known + unknown
     return ordered
 
 
@@ -552,6 +619,24 @@ def sort_patient_groups(
             key=lambda group: max(open_duration(item, now) for item in group.items),
             reverse=True,
         )
+    elif filters.ordering in (ORDER_LOS_ASC, ORDER_LOS_DESC):
+        # Unknown stays keep their default order at the end in both
+        # directions; known groups sort numerically with stable ties.
+        known = [
+            group for group in groups
+            if group.occupation.length_of_stay_days is not None
+        ]
+        unknown = [
+            group for group in groups
+            if group.occupation.length_of_stay_days is None
+        ]
+        known.sort(
+            key=lambda group: _known_los_days(
+                group.occupation.length_of_stay_days
+            ),
+            reverse=filters.ordering == ORDER_LOS_DESC,
+        )
+        groups = known + unknown
     return groups
 
 

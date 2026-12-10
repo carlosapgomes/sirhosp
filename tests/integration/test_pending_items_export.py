@@ -113,6 +113,7 @@ def _make_census_row(
     leito: str = "L01",
     especialidade: str = "",
     captured_at: str = "2026-06-10T08:00:00",
+    tempo_internacao: int | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         captured_at=_dt(captured_at),
@@ -122,6 +123,7 @@ def _make_census_row(
         nome="PACIENTE SINTETICO",
         especialidade=especialidade,
         bed_status=BedStatus.OCCUPIED,
+        tempo_internacao=tempo_internacao,
     )
 
 
@@ -1058,3 +1060,52 @@ class TestExportConfirmedExit:
         history_body = history.content.decode()
         assert "PACIENTE SINTETICO P_EXP_REAL_EXIT" in history_body
         assert "Sistema" in history_body
+
+
+@pytest.mark.django_db
+class TestExportLengthOfStayOrdering:
+    """LOS-PEND-S1 R3/R4: shared sorter reorders the still-23-column XLSX."""
+
+    def _scene(self) -> dict[str, PendingItem]:
+        items: dict[str, PendingItem] = {}
+        rows = [
+            ("P_LOSE_100", "L01", 100),
+            ("P_LOSE_2", "L02", 2),
+            ("P_LOSE_N", "L03", None),
+            ("P_LOSE_10", "L04", 10),
+            ("P_LOSE_0", "L05", 0),
+        ]
+        for key, leito, tempo in rows:
+            patient = _make_patient(key)
+            admission = _make_admission(patient, f"ADM_{key}", start=None)
+            _make_census_row(key, leito=leito, tempo_internacao=tempo)
+            items[key] = _make_item(admission, description=f"item {key}")
+        return items
+
+    def test_export_orders_by_length_of_stay_keeping_23_columns(
+        self, reader_client: Client
+    ) -> None:
+        self._scene()
+        asc = _workbook(
+            reader_client.get(f"{EXPORT_URL}?ordenar=internacao_asc")
+        )
+        assert [cell.value for cell in asc[1]] == EXPECTED_HEADERS
+        assert len(EXPECTED_HEADERS) == 23
+        assert _descriptions(asc) == [
+            "item P_LOSE_0", "item P_LOSE_2", "item P_LOSE_10",
+            "item P_LOSE_100", "item P_LOSE_N",
+        ]
+        desc = _workbook(
+            reader_client.get(f"{EXPORT_URL}?ordenar=internacao_desc")
+        )
+        assert _descriptions(desc) == [
+            "item P_LOSE_100", "item P_LOSE_10", "item P_LOSE_2",
+            "item P_LOSE_0", "item P_LOSE_N",
+        ]
+        grouped = _workbook(
+            reader_client.get(
+                f"{EXPORT_URL}?view=patients&page=2"
+                "&ordenar=internacao_asc"
+            )
+        )
+        assert _descriptions(grouped) == _descriptions(asc)
