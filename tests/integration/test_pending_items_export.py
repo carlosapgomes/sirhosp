@@ -1,7 +1,8 @@
 """PEND-S4/STRUCT-PEND-S4: pending-items XLSX export HTTP integration.
 
-Covers R1-R5: the exact 23-column PP-08 contract with one row per item
-in its current state, native date/datetime/id cells, the four catalog
+Covers R1-R6 (LOS-PEND-S2): the exact 22-column PP-08 contract (no
+technical ids, native integer length of stay after Nome) with one row per item
+in its current state, native date/datetime cells, the four catalog
 profiles (scheduling with and without RNM complements, treatment
 period, signature and simple), literal text safety, the shared
 conservative cut (filters, no pagination, ambiguity exclusion, empty
@@ -14,8 +15,10 @@ All fixtures are synthetic; no production source is ever contacted.
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta
 from io import BytesIO
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import openpyxl
@@ -51,10 +54,9 @@ UTC = ZoneInfo("UTC")
 EXPORT_URL = "/pendencias/export.xlsx"
 
 EXPECTED_HEADERS = [
-    "ID da pendência",
-    "ID da internação",
     "Registro",
     "Nome",
+    "Tempo de internação (dias)",
     "Unidade atual",
     "Leito",
     "Primeira unidade de internação",
@@ -113,6 +115,7 @@ def _make_census_row(
     leito: str = "L01",
     especialidade: str = "",
     captured_at: str = "2026-06-10T08:00:00",
+    tempo_internacao: int | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         captured_at=_dt(captured_at),
@@ -122,6 +125,7 @@ def _make_census_row(
         nome="PACIENTE SINTETICO",
         especialidade=especialidade,
         bed_status=BedStatus.OCCUPIED,
+        tempo_internacao=tempo_internacao,
     )
 
 
@@ -172,11 +176,14 @@ def _eligible_admission(
     setor: str = "CLINICA MEDICA",
     leito: str = "L01",
     especialidade: str = "",
+    tempo_internacao: int | None = None,
+    admission_start: str | None = "2026-06-01T08:00:00",
 ) -> Admission:
     patient = _make_patient(key)
-    admission = _make_admission(patient, f"ADM_{key}")
+    admission = _make_admission(patient, f"ADM_{key}", start=admission_start)
     _make_census_row(
-        key, setor=setor, leito=leito, especialidade=especialidade
+        key, setor=setor, leito=leito, especialidade=especialidade,
+        tempo_internacao=tempo_internacao,
     )
     return admission
 
@@ -197,12 +204,26 @@ def _cell(ws, row: int, header: str):
     return ws.cell(row=row, column=COLUMN[header] + 1)
 
 
-def _row_for(ws, item_id: int) -> int:
+def _row_for(ws, description: str) -> int:
+    """Locate a row by its unique synthetic public description marker."""
     assert ws is not None
     for row in range(2, ws.max_row + 1):
-        if _cell(ws, row, "ID da pendência").value == item_id:
+        if _cell(ws, row, "Descrição/observação").value == description:
             return row
-    raise AssertionError(f"item {item_id} not exported")
+    raise AssertionError(f"item {description!r} not exported")
+
+
+def _markers(ws) -> list[tuple[str, str, str, str]]:
+    """Exact public identity tuples (registro, nome, tipo, descricao)."""
+    return [
+        (
+            row[COLUMN["Registro"]],
+            row[COLUMN["Nome"]],
+            row[COLUMN["Tipo"]],
+            row[COLUMN["Descrição/observação"]],
+        )
+        for row in _rows(ws)
+    ]
 
 
 def _descriptions(ws) -> list[str]:
@@ -459,7 +480,7 @@ class TestExportColumnsAndValues:
         )
         admission = _eligible_admission(
             "P_EXP_COL", setor="UTI GERAL", leito="U07",
-            especialidade="CIV",
+            especialidade="CIV", tempo_internacao=12,
         )
         outro = PendingItemType.objects.get(slug=OUTRO_SLUG)
         item = PendingItem.objects.create(
@@ -484,8 +505,10 @@ class TestExportColumnsAndValues:
         assert list(EXPORT_HEADERS) == EXPECTED_HEADERS
         rows = _rows(ws)
         assert len(rows) == 1
-        assert rows[0][COLUMN["ID da pendência"]] == item.pk
-        assert rows[0][COLUMN["ID da internação"]] == admission.pk
+        assert "ID da pendência" not in EXPECTED_HEADERS
+        assert "ID da internação" not in EXPECTED_HEADERS
+        assert rows[0][COLUMN["Tempo de internação (dias)"]] == 12
+        assert _cell(ws, 2, "Tempo de internação (dias)").data_type == "n"
         assert rows[0][COLUMN["Registro"]] == "P_EXP_COL"
         assert rows[0][COLUMN["Nome"]] == "PACIENTE SINTETICO P_EXP_COL"
         assert rows[0][COLUMN["Unidade atual"]] == "UTI GERAL"
@@ -629,8 +652,7 @@ class TestExportProfilesAndCellTypes:
         for name in ("tomografia", "rnm", "antibioticos", "sumario", "outro"):
             item = scene[name]
             assert isinstance(item, PendingItem)
-            row = _row_for(ws, item.pk)
-            assert _cell(ws, row, "ID da internação").value == admission.pk
+            row = _row_for(ws, item.description)
             assert _cell(ws, row, "Registro").value == "0001234"
             assert _cell(ws, row, "Registro").data_type in ("s", "inlineStr")
             assert _cell(ws, row, "Status").value == "Ativa"
@@ -642,7 +664,7 @@ class TestExportProfilesAndCellTypes:
         # Scheduling without RNM complements: date native, complements N/A.
         rnm = scene["rnm"]
         assert isinstance(rnm, PendingItem)
-        row = _row_for(ws, rnm.pk)
+        row = _row_for(ws, rnm.description)
         assert _cell(ws, row, "Categoria").value == (
             "CHD (Centro de Hemorragia Digestiva)"
         )
@@ -661,7 +683,7 @@ class TestExportProfilesAndCellTypes:
         # Tomografia: scheduled with known date, RNM complements empty.
         tomografia = scene["tomografia"]
         assert isinstance(tomografia, PendingItem)
-        row = _row_for(ws, tomografia.pk)
+        row = _row_for(ws, tomografia.description)
         assert _cell(ws, row, "Agendada?").value == "Sim"
         assert _cell(ws, row, "Data agendada").value == datetime(
             2026, 1, 1, 0, 0
@@ -672,7 +694,7 @@ class TestExportProfilesAndCellTypes:
         # Treatment period: both dates native, scheduling/signature N/A.
         antibioticos = scene["antibioticos"]
         assert isinstance(antibioticos, PendingItem)
-        row = _row_for(ws, antibioticos.pk)
+        row = _row_for(ws, antibioticos.description)
         assert _cell(ws, row, "Agendada?").value in ("", None)
         assert _cell(ws, row, "Data agendada").value in ("", None)
         assert _cell(ws, row, "Início do tratamento").value == datetime(
@@ -686,7 +708,7 @@ class TestExportProfilesAndCellTypes:
         # Signature: institutional wall clock, tz-naive Excel instant.
         sumario = scene["sumario"]
         assert isinstance(sumario, PendingItem)
-        row = _row_for(ws, sumario.pk)
+        row = _row_for(ws, sumario.description)
         signature = _cell(ws, row, "Assinatura do sumário em")
         assert signature.is_date is True
         assert signature.number_format == "dd/mm/yyyy hh:mm"
@@ -697,7 +719,7 @@ class TestExportProfilesAndCellTypes:
         # Simple record: every detail cell is empty, none reads as Não.
         outro = scene["outro"]
         assert isinstance(outro, PendingItem)
-        row = _row_for(ws, outro.pk)
+        row = _row_for(ws, outro.description)
         for header in (
             "Agendada?",
             "Data agendada",
@@ -722,7 +744,7 @@ class TestExportProfilesAndCellTypes:
             scheduled_date=date(2026, 1, 1),
         )
         ws = _workbook(reader_client.get(EXPORT_URL))
-        cell = _cell(ws, _row_for(ws, item.pk), "Data agendada")
+        cell = _cell(ws, _row_for(ws, item.description), "Data agendada")
         assert cell.value == datetime(2026, 1, 1, 0, 0)
         assert cell.value.date() == date(2026, 1, 1)
 
@@ -736,7 +758,7 @@ class TestExportProfilesAndCellTypes:
             updated_at=datetime(2026, 6, 10, 18, 45, tzinfo=UTC),
         )
         ws = _workbook(reader_client.get(EXPORT_URL))
-        row = _row_for(ws, item.pk)
+        row = _row_for(ws, item.description)
         created = _cell(ws, row, "Criado em")
         updated = _cell(ws, row, "Atualizado em")
         assert created.value == datetime(2026, 6, 10, 12, 0)
@@ -754,7 +776,7 @@ class TestExportProfilesAndCellTypes:
             admission, chd_rnm, description="agendada legada"
         )
         ws = _workbook(reader_client.get(EXPORT_URL))
-        row = _row_for(ws, item.pk)
+        row = _row_for(ws, item.description)
         assert _cell(ws, row, "Agendada?").value == "Não informado"
         assert _cell(ws, row, "Data agendada").value in ("", None)
         assert _cell(ws, row, "Contraste").value == "Não informado"
@@ -782,9 +804,9 @@ class TestExportSheetUsability:
         ws = _workbook(reader_client.get(f"{EXPORT_URL}?unidade=INEXISTENTE"))
         assert ws is not None
         assert ws.max_row == 1
-        assert ws.max_column == 23
+        assert ws.max_column == 22
         assert ws.freeze_panes == "A2"
-        assert ws.auto_filter.ref == "A1:W1"
+        assert ws.auto_filter.ref == "A1:V1"
 
 
 @pytest.mark.django_db
@@ -843,10 +865,10 @@ class TestExportEnvelope:
         ws = _workbook(reader_client.get(EXPORT_URL))
         assert ws is not None
         assert payload in _descriptions(ws)
-        row = _row_for(ws, text_item.pk)
+        row = _row_for(ws, text_item.description)
         for header in ("Descrição/observação", "Nome", "Registro"):
             assert _cell(ws, row, header).data_type in ("s", "inlineStr")
-        date_row = _row_for(ws, date_item.pk)
+        date_row = _row_for(ws, date_item.description)
         assert _cell(ws, date_row, "Data agendada").is_date is True
         assert _cell(ws, date_row, "Descrição/observação").data_type in (
             "s",
@@ -895,7 +917,7 @@ class TestCategorizedExportParity:
         chd_item = _make_typed_item(
             admission, chd_rnm, description="marcador-cat-chd"
         )
-        imagem_item = _make_typed_item(
+        _make_typed_item(
             admission, imagem_rnm, description="marcador-cat-imagem"
         )
         category = chd_rnm.category_id
@@ -906,11 +928,13 @@ class TestCategorizedExportParity:
         assert "marcador-cat-imagem" not in panel
         ws = _workbook(reader_client.get(f"{EXPORT_URL}?categoria={category}"))
         assert _descriptions(ws) == ["marcador-cat-chd"]
-        assert [
-            row[COLUMN["ID da pendência"]] for row in _rows(ws)
-        ] == [chd_item.pk]
-        assert imagem_item.pk not in [
-            row[COLUMN["ID da pendência"]] for row in _rows(ws)
+        assert _markers(ws) == [
+            (
+                "P_EXP_CAT",
+                "PACIENTE SINTETICO P_EXP_CAT",
+                chd_item.item_type.name,
+                "marcador-cat-chd",
+            )
         ]
         incompatible = _workbook(
             reader_client.get(
@@ -928,7 +952,7 @@ class TestCategorizedExportParity:
     ) -> None:
         admission = _eligible_admission("P_EXP_CAT_STATUS")
         chd_rnm = PendingItemType.objects.get(slug="chd-rnm")
-        active = _make_typed_item(
+        _make_typed_item(
             admission, chd_rnm, description="marcador-cat-ativa"
         )
         finalized = _make_typed_item(
@@ -946,18 +970,16 @@ class TestCategorizedExportParity:
                 )
             )
             assert default.max_row == 2
-            assert [row[COLUMN["ID da pendência"]] for row in _rows(default)] == [
-                active.pk
-            ]
+            assert _descriptions(default) == ["marcador-cat-ativa"]
             everything = _workbook(
                 reader_client.get(
                     f"{EXPORT_URL}?view={view}"
                     f"&categoria={category}&status=all"
                 )
             )
-            assert sorted(
-                row[COLUMN["ID da pendência"]] for row in _rows(everything)
-            ) == sorted([active.pk, finalized.pk])
+            assert sorted(_descriptions(everything)) == sorted(
+                ["marcador-cat-ativa", "marcador-cat-finalizada"]
+            )
 
     def test_confirmed_exit_leaves_panel_indicators_and_workbook(
         self, reader_client: Client
@@ -1058,3 +1080,548 @@ class TestExportConfirmedExit:
         history_body = history.content.decode()
         assert "PACIENTE SINTETICO P_EXP_REAL_EXIT" in history_body
         assert "Sistema" in history_body
+
+
+@pytest.mark.django_db
+class TestExportLengthOfStayOrdering:
+    """LOS-PEND-S2 R1/R2/R4: 22-column XLSX, native stay, shared sorter."""
+
+    def _scene(self) -> dict[str, PendingItem]:
+        items: dict[str, PendingItem] = {}
+        rows = [
+            ("P_LOSE_100", "L01", 100),
+            ("P_LOSE_2", "L02", 2),
+            ("P_LOSE_N", "L03", None),
+            ("P_LOSE_10", "L04", 10),
+            ("P_LOSE_0", "L05", 0),
+        ]
+        for key, leito, tempo in rows:
+            patient = _make_patient(key)
+            admission = _make_admission(patient, f"ADM_{key}", start=None)
+            _make_census_row(key, leito=leito, tempo_internacao=tempo)
+            items[key] = _make_item(admission, description=f"item {key}")
+        return items
+
+    def test_export_orders_by_length_of_stay_in_22_columns(
+        self, reader_client: Client
+    ) -> None:
+        self._scene()
+        asc = _workbook(
+            reader_client.get(f"{EXPORT_URL}?ordenar=internacao_asc")
+        )
+        assert [cell.value for cell in asc[1]] == EXPECTED_HEADERS
+        assert len(EXPECTED_HEADERS) == 22
+        assert _descriptions(asc) == [
+            "item P_LOSE_0", "item P_LOSE_2", "item P_LOSE_10",
+            "item P_LOSE_100", "item P_LOSE_N",
+        ]
+        desc = _workbook(
+            reader_client.get(f"{EXPORT_URL}?ordenar=internacao_desc")
+        )
+        assert _descriptions(desc) == [
+            "item P_LOSE_100", "item P_LOSE_10", "item P_LOSE_2",
+            "item P_LOSE_0", "item P_LOSE_N",
+        ]
+        assert [
+            row[COLUMN["Tempo de internação (dias)"]] for row in _rows(asc)
+        ] == [0, 2, 10, 100, None]
+        assert [
+            row[COLUMN["Tempo de internação (dias)"]] for row in _rows(desc)
+        ] == [100, 10, 2, 0, None]
+        grouped = _workbook(
+            reader_client.get(
+                f"{EXPORT_URL}?view=patients&page=2"
+                "&ordenar=internacao_asc"
+            )
+        )
+        assert _descriptions(grouped) == _descriptions(asc)
+
+
+@pytest.mark.django_db
+class TestExportLengthOfStayFixedClockParity:
+    """LOS-PEND-S2 R2 (fix-1): fixed-clock page-to-XLSX stay parity.
+
+    Under ONE frozen institutional clock, both panel views and the XLSX
+    must show the same resolved stay per item: the local civil-date
+    fallback when the census value is missing, census precedence when it
+    diverges from the fallback duration (zero included), and blank/
+    ``Não informado`` when unknown. The XLSX value must be a native
+    integer cell, not merely the same rendered text.
+    """
+
+    FIXED_NOW = "2026-06-20T12:00:00"
+    # (patient key, marker, census tempo, admission start, expected stay)
+    CASES = [
+        ("P_LOS_FB3", "los-fallback-3", None, "2026-06-17T08:00:00", 3),
+        ("P_LOS_FB0", "los-fallback-zero", None, "2026-06-20T00:30:00", 0),
+        ("P_LOS_CEN7", "los-census-wins-7", 7, "2026-06-17T08:00:00", 7),
+        ("P_LOS_CEN0", "los-census-zero", 0, "2026-06-01T08:00:00", 0),
+        ("P_LOS_UNK", "los-unknown", None, None, None),
+    ]
+
+    def _scene(self) -> dict[str, int | None]:
+        expected: dict[str, int | None] = {}
+        for key, marker, tempo, start, stay in self.CASES:
+            patient = _make_patient(key)
+            admission = _make_admission(patient, f"ADM_{key}", start=start)
+            _make_census_row(key, tempo_internacao=tempo)
+            _make_item(admission, description=marker)
+            expected[marker] = stay
+        return expected
+
+    @staticmethod
+    def _html_stay_days(html: str, marker: str) -> int | None:
+        """Stay rendered for ``marker``: in both views the duration label
+        precedes the description (group header / row's patient cell), so
+        the last label before the marker belongs to that item."""
+        marker_at = html.index(marker)
+        label_at = html.rindex("Tempo de internação:", 0, marker_at)
+        tail = html[label_at:marker_at]
+        if "Não informado" in tail:
+            return None
+        match = re.search(r"Tempo de internação:\s*(\d+)\s*(dia|dias)\b", tail)
+        assert match is not None, marker
+        return int(match.group(1))
+
+    def test_fallback_and_census_precedence_match_page_and_workbook(
+        self, reader_client: Client
+    ) -> None:
+        expected = self._scene()
+        fixed_now = _dt(self.FIXED_NOW)
+        # Same frozen clock for panel (both views) and the workbook:
+        # ``django.utils.timezone`` is the module both views call.
+        with patch.object(timezone, "now", return_value=fixed_now):
+            for view in ("patients", "items"):
+                html = reader_client.get(
+                    f"/pendencias/?view={view}"
+                ).content.decode()
+                for marker, stay in expected.items():
+                    assert self._html_stay_days(html, marker) == stay, (
+                        view, marker,
+                    )
+            ws = _workbook(reader_client.get(EXPORT_URL))
+        assert [c.value for c in ws[1]] == EXPECTED_HEADERS
+        assert sorted(_descriptions(ws)) == sorted(expected)
+        for marker, stay in expected.items():
+            cell = _cell(ws, _row_for(ws, marker), "Tempo de internação (dias)")
+            if stay is None:
+                assert cell.value in (None, ""), marker
+            else:
+                assert cell.value == stay, marker
+                assert isinstance(cell.value, int)
+                assert not isinstance(cell.value, bool)
+                assert cell.data_type == "n", marker
+
+
+@pytest.mark.django_db
+class TestExportFilterMatrixParity:
+    """LOS-PEND-S2 R3/R5: exact filtered selection, isolated and combined.
+
+    Markers are unique public descriptions; panel HTML and XLSX must agree
+    exactly (including non-matching items of the same patient). Invalid or
+    empty selections export headers only, in both views and any page.
+    """
+
+    def _scene(self) -> dict[str, object]:
+        from apps.pending_items.models import (
+            STATUS_ACTIVE as ACTIVE,
+        )
+
+        creator = User.objects.create_user(
+            username="fm_creator", password="pw123456"
+        )
+        creator_other = User.objects.create_user(
+            username="fm_creator_other", password="pw123456"
+        )
+        updater = User.objects.create_user(
+            username="fm_updater", password="pw123456"
+        )
+        updater_other = User.objects.create_user(
+            username="fm_updater_other", password="pw123456"
+        )
+        adm_a = _eligible_admission(
+            "P_FM_A", setor="UTI", leito="U01", especialidade="CIV",
+            tempo_internacao=5, admission_start=None,
+        )
+        adm_b = _eligible_admission(
+            "P_FM_B", setor="ENF", leito="E01", especialidade="ORT",
+            tempo_internacao=None, admission_start=None,
+        )
+        adm_c = _eligible_admission(
+            "P_FM_C", setor="UTI", leito="U02", especialidade="CIV",
+            tempo_internacao=100, admission_start=None,
+        )
+        chd_rnm = PendingItemType.objects.get(slug="chd-rnm")
+        imagem_rnm = PendingItemType.objects.get(slug="imagem-rnm")
+        outro = PendingItemType.objects.get(slug=OUTRO_SLUG)
+        now = timezone.now()
+
+        def stamp(item, *, age_days, finalized_days_ago=None,
+                  target_status=None):
+            created = now - timedelta(days=age_days)
+            updates = {"created_at": created, "updated_at": created}
+            if finalized_days_ago is not None:
+                updates["finalized_at"] = now - timedelta(
+                    days=finalized_days_ago
+                )
+                updates["status"] = target_status
+            PendingItem.objects.filter(pk=item.pk).update(**updates)
+            item.refresh_from_db()
+            return item
+
+        a1 = stamp(
+            _make_typed_item(
+                adm_a, chd_rnm, description="fm-alvo-a1",
+                created_by=creator, created_by_name="fm_creator",
+                updated_by=updater, updated_by_name="fm_updater",
+                is_system_updated=False,
+            ),
+            age_days=6,
+        )
+        a2 = stamp(
+            _make_typed_item(
+                adm_a, outro, description="fm-a2-mesmo-paciente-outro-tipo",
+                created_by=creator, created_by_name="fm_creator",
+                updated_by=updater, updated_by_name="fm_updater",
+                is_system_updated=False,
+            ),
+            age_days=6,
+        )
+        a3 = stamp(
+            _make_typed_item(
+                adm_a, chd_rnm, description="fm-a3-resolvida",
+                created_by=creator_other,
+                created_by_name="fm_creator_other",
+                updated_by=updater_other,
+                updated_by_name="fm_updater_other",
+                is_system_updated=False,
+            ),
+            age_days=6, finalized_days_ago=1,
+            target_status=STATUS_RESOLVED,
+        )
+        b1 = stamp(
+            _make_typed_item(
+                adm_b, chd_rnm, description="fm-b1-outra-unidade",
+                created_by=creator, created_by_name="fm_creator",
+                updated_by=updater, updated_by_name="fm_updater",
+                is_system_updated=False,
+            ),
+            age_days=6,
+        )
+        b2 = stamp(
+            _make_typed_item(
+                adm_b, imagem_rnm, description="fm-b2-sistema",
+                created_by=creator_other,
+                created_by_name="fm_creator_other",
+                updated_by=None, updated_by_name="Sistema",
+                is_system_updated=True,
+            ),
+            age_days=9, finalized_days_ago=2,
+            target_status=STATUS_CLOSED_UNRESOLVED,
+        )
+        c1 = stamp(
+            _make_typed_item(
+                adm_c, chd_rnm, description="fm-c1-recente",
+                created_by=creator, created_by_name="fm_creator",
+                updated_by=updater_other,
+                updated_by_name="fm_updater_other",
+                is_system_updated=False,
+            ),
+            age_days=1,
+        )
+        assert ACTIVE == STATUS_ACTIVE
+        return {
+            "creator": creator, "updater": updater,
+            "chd_rnm": chd_rnm, "imagem_rnm": imagem_rnm,
+            "a1": a1, "a2": a2, "a3": a3, "b1": b1, "b2": b2, "c1": c1,
+            "now": now,
+        }
+
+    def _export_descriptions_sorted(self, reader_client, query: str):
+        ws = _workbook(reader_client.get(f"{EXPORT_URL}{query}"))
+        return ws, sorted(_descriptions(ws))
+
+    def test_isolated_and_combined_filter_matrix(
+        self, reader_client: Client
+    ) -> None:
+        scene = self._scene()
+        creator = scene["creator"]
+        updater = scene["updater"]
+        chd_rnm = scene["chd_rnm"]
+        assert isinstance(chd_rnm, PendingItemType)
+        assert isinstance(creator, User) and isinstance(updater, User)
+        chd_category = chd_rnm.category_id
+        cases: list[tuple[str, list[str]]] = [
+            ("", ["fm-alvo-a1", "fm-a2-mesmo-paciente-outro-tipo",
+                  "fm-b1-outra-unidade", "fm-c1-recente"]),
+            ("?status=resolved", ["fm-a3-resolvida"]),
+            ("?status=closed_unresolved", ["fm-b2-sistema"]),
+            ("?status=all", ["fm-a2-mesmo-paciente-outro-tipo",
+                             "fm-a3-resolvida", "fm-alvo-a1",
+                             "fm-b1-outra-unidade", "fm-b2-sistema",
+                             "fm-c1-recente"]),
+            ("?unidade=UTI", ["fm-alvo-a1",
+                              "fm-a2-mesmo-paciente-outro-tipo",
+                              "fm-c1-recente"]),
+            ("?leito=U01", ["fm-alvo-a1",
+                            "fm-a2-mesmo-paciente-outro-tipo"]),
+            ("?especialidade=CIV", ["fm-alvo-a1",
+                                    "fm-a2-mesmo-paciente-outro-tipo",
+                                    "fm-c1-recente"]),
+            (f"?categoria={chd_category}",
+             ["fm-alvo-a1", "fm-b1-outra-unidade", "fm-c1-recente"]),
+            (f"?tipo={chd_rnm.pk}",
+             ["fm-alvo-a1", "fm-b1-outra-unidade", "fm-c1-recente"]),
+            (f"?status=all&criador={creator.pk}",
+             ["fm-a2-mesmo-paciente-outro-tipo", "fm-alvo-a1",
+              "fm-b1-outra-unidade", "fm-c1-recente"]),
+            (f"?status=all&atualizador={updater.pk}",
+             ["fm-a2-mesmo-paciente-outro-tipo", "fm-alvo-a1",
+              "fm-b1-outra-unidade"]),
+            ("?status=all&atualizador=system", ["fm-b2-sistema"]),
+            ("?min_dias=5", ["fm-a2-mesmo-paciente-outro-tipo",
+                             "fm-alvo-a1", "fm-b1-outra-unidade"]),
+            ("?max_dias=2", ["fm-c1-recente"]),
+            ("?min_dias=5&max_dias=7",
+             ["fm-a2-mesmo-paciente-outro-tipo", "fm-alvo-a1",
+              "fm-b1-outra-unidade"]),
+            # Restrictive combined query: every other marker fails at
+            # least one criterion (A2 category/type, A3 creator/updater,
+            # B1 unit/bed/specialty, B2 unit/bed/specialty/type/author,
+            # C1 bed/age/updater).
+            (
+                f"?status=all&unidade=UTI&leito=U01&especialidade=CIV"
+                f"&categoria={chd_category}&tipo={chd_rnm.pk}"
+                f"&criador={creator.pk}&atualizador={updater.pk}"
+                f"&min_dias=5&max_dias=7",
+                ["fm-alvo-a1"],
+            ),
+        ]
+        all_markers = [
+            "fm-alvo-a1", "fm-a2-mesmo-paciente-outro-tipo",
+            "fm-a3-resolvida", "fm-b1-outra-unidade", "fm-b2-sistema",
+            "fm-c1-recente",
+        ]
+        for query, expected in cases:
+            for view in ("patients", "items"):
+                sep = "&" if query else "?"
+                ws, found = self._export_descriptions_sorted(
+                    reader_client, f"{query}{sep}view={view}&page=2"
+                )
+                assert found == sorted(expected), (query, view)
+                assert [c.value for c in ws[1]] == EXPECTED_HEADERS
+            # Panel (page 1) agrees: expected markers present, others not.
+            panel_query = query if query else ""
+            html = reader_client.get(
+                f"/pendencias/{panel_query}"
+            ).content.decode()
+            for marker in expected:
+                assert marker in html, (query, marker)
+            for marker in all_markers:
+                if marker not in expected:
+                    assert marker not in html, (query, marker)
+
+        # Unknown stay does not exclude: B1 exports with a blank duration,
+        # while known stays are native integers (A=5, C=100).
+        ws = _workbook(reader_client.get(EXPORT_URL))
+        stays = {
+            row[COLUMN["Descrição/observação"]]: row[
+                COLUMN["Tempo de internação (dias)"]
+            ]
+            for row in _rows(ws)
+        }
+        assert stays["fm-alvo-a1"] == 5
+        assert stays["fm-c1-recente"] == 100
+        assert stays["fm-b1-outra-unidade"] in ("", None)
+
+    def test_multipage_restrictive_combination_both_views_and_pages(
+        self, reader_client: Client
+    ) -> None:
+        """R3 (fix-1): one restrictive combination beyond one panel page.
+
+        22 distinct matching patients / 23 matching items (>20 per
+        page in both modes) under unit+specialty+category+type+
+        creator+human updater+open-age bounds (default active status).
+        Each distractor fails at least one included criterion,
+        including a non-matching item on a matching patient. Panel
+        pages 1+2 union must equal the expected markers exactly (no
+        duplicates, disjoint pages); every workbook downloaded with
+        page=1 or page=2 in either view must equal the full set.
+        """
+        creator = User.objects.create_user(
+            username="mp_creator", password="pw123456"
+        )
+        creator_other = User.objects.create_user(
+            username="mp_creator_other", password="pw123456"
+        )
+        updater = User.objects.create_user(
+            username="mp_updater", password="pw123456"
+        )
+        updater_other = User.objects.create_user(
+            username="mp_updater_other", password="pw123456"
+        )
+        chd_rnm = PendingItemType.objects.get(slug="chd-rnm")
+        outro = PendingItemType.objects.get(slug=OUTRO_SLUG)
+        now = timezone.now()
+
+        def make_item(admission, item_type, marker, *, creator_by,
+                      updater_by, age_days, resolved=False):
+            item = _make_typed_item(
+                admission, item_type, description=marker,
+                created_by=creator_by,
+                created_by_name=creator_by.username,
+                updated_by=updater_by,
+                updated_by_name=updater_by.username,
+                is_system_updated=False,
+            )
+            created = now - timedelta(days=age_days)
+            updates = {"created_at": created, "updated_at": created}
+            if resolved:
+                updates["finalized_at"] = now - timedelta(days=1)
+                updates["status"] = STATUS_RESOLVED
+            PendingItem.objects.filter(pk=item.pk).update(**updates)
+            return item
+
+        def make_admission(key, *, setor="UTI", especialidade="CIV"):
+            return _eligible_admission(
+                key, setor=setor, leito=f"M{key[-2:]}",
+                especialidade=especialidade, tempo_internacao=6,
+                admission_start=None,
+            )
+
+        expected: list[str] = []
+        first_admission = None
+        for index in range(AGGREGATE_PER_PAGE + 2):
+            admission = make_admission(f"P_MP_{index:02d}")
+            if first_admission is None:
+                first_admission = admission
+            marker = f"mp-match-{index:02d}"
+            make_item(admission, chd_rnm, marker, creator_by=creator,
+                      updater_by=updater, age_days=6)
+            expected.append(marker)
+        # Second matching item on the first matching patient: the
+        # workbook/panel must carry both, with exact multiplicity.
+        make_item(first_admission, chd_rnm, "mp-match-00b",
+                  creator_by=creator, updater_by=updater, age_days=6)
+        expected.append("mp-match-00b")
+
+        distractors: list[str] = []
+
+        def distractor(key, marker, **kwargs):
+            admission = kwargs.pop("admission", None) or make_admission(key)
+            defaults = {
+                "creator_by": creator, "updater_by": updater,
+                "age_days": 6,
+            }
+            defaults.update(kwargs)
+            make_item(admission, chd_rnm, marker, **defaults)
+            distractors.append(marker)
+
+        # Same patient as a match, but Outro type (category/type fail).
+        make_item(first_admission, outro, "mp-dist-same-patient-type",
+                  creator_by=creator, updater_by=updater, age_days=6)
+        distractors.append("mp-dist-same-patient-type")
+        distractor("P_MP_D1", "mp-dist-creator", creator_by=creator_other)
+        distractor("P_MP_D2", "mp-dist-updater", updater_by=updater_other)
+        distractor("P_MP_D3", "mp-dist-age-too-recent", age_days=1)
+        distractor("P_MP_D4", "mp-dist-age-too-old", age_days=9)
+        distractor("P_MP_D5", "mp-dist-resolved", resolved=True)
+        adm_unit = _eligible_admission(
+            "P_MP_D6", setor="ENF", leito="M06x", especialidade="CIV",
+            tempo_internacao=6, admission_start=None,
+        )
+        distractor("unused", "mp-dist-unit", admission=adm_unit)
+        adm_spec = _eligible_admission(
+            "P_MP_D7", setor="UTI", leito="M07x", especialidade="ORT",
+            tempo_internacao=6, admission_start=None,
+        )
+        distractor("unused", "mp-dist-specialty", admission=adm_spec)
+
+        query = (
+            f"unidade=UTI&especialidade=CIV&categoria={chd_rnm.category_id}"
+            f"&tipo={chd_rnm.pk}&criador={creator.pk}"
+            f"&atualizador={updater.pk}&min_dias=5&max_dias=7"
+        )
+
+        def present_markers(html: str, markers: list[str]) -> list[str]:
+            found = []
+            for marker in markers:
+                hits = re.findall(
+                    rf"{re.escape(marker)}(?![\w-])", html
+                )
+                assert len(hits) <= 1, marker
+                if hits:
+                    found.append(marker)
+            return found
+
+        for view in ("patients", "items"):
+            pages: list[list[str]] = []
+            for page in (1, 2):
+                html = reader_client.get(
+                    f"/pendencias/?{query}&view={view}&page={page}"
+                ).content.decode()
+                pages.append(present_markers(html, expected))
+                for marker in distractors:
+                    assert not re.search(
+                        rf"{re.escape(marker)}(?![\w-])", html
+                    ), (view, page, marker)
+                ws = _workbook(reader_client.get(
+                    f"{EXPORT_URL}?{query}&view={view}&page={page}"
+                ))
+                assert [c.value for c in ws[1]] == EXPECTED_HEADERS
+                assert sorted(_descriptions(ws)) == sorted(expected), (
+                    view, page,
+                )
+                assert len(_descriptions(ws)) == len(expected)
+                assert len(set(_markers(ws))) == len(expected)
+                assert len({row[0] for row in _markers(ws)}) == (
+                    AGGREGATE_PER_PAGE + 2
+                ), (view, page)
+            union = pages[0] + pages[1]
+            assert sorted(union) == sorted(expected), view
+            assert len(union) == len(set(union)) == len(expected), view
+            assert set(pages[0]).isdisjoint(pages[1]), view
+            assert pages[0] and pages[1], view
+            if view == "items":
+                assert len(pages[0]) == AGGREGATE_PER_PAGE
+                assert len(pages[1]) == len(expected) - AGGREGATE_PER_PAGE
+            else:
+                # Page 1 holds a full page of *groups*; page 2 the rest.
+                html1 = reader_client.get(
+                    f"/pendencias/?{query}&view={view}&page=1"
+                ).content.decode()
+                html2 = reader_client.get(
+                    f"/pendencias/?{query}&view={view}&page=2"
+                ).content.decode()
+                assert len(set(re.findall(r"Registro (P_MP_\d+)", html1))) == AGGREGATE_PER_PAGE
+                assert len(set(re.findall(r"Registro (P_MP_\d+)", html2))) == 2
+
+    def test_invalid_and_valid_empty_export_headers_only(
+        self, reader_client: Client
+    ) -> None:
+        scene = self._scene()
+        chd_rnm = scene["chd_rnm"]
+        imagem_rnm = scene["imagem_rnm"]
+        assert isinstance(chd_rnm, PendingItemType)
+        assert isinstance(imagem_rnm, PendingItemType)
+        chd_category = chd_rnm.category_id
+        invalid_queries = [
+            "?categoria=abc", "?tipo=xyz", "?criador=xyz",
+            "?atualizador=xyz", "?min_dias=-1", "?max_dias=-2",
+            "?min_dias=5&max_dias=2", "?min_dias=abc",
+            f"?categoria={chd_category}&tipo={imagem_rnm.pk}",
+            "?unidade=INEXISTENTE", "?leito=ZZ99",
+            "?unidade=UTI&leito=E01",
+        ]
+        for query in invalid_queries:
+            for view in ("patients", "items"):
+                ws = _workbook(
+                    reader_client.get(
+                        f"{EXPORT_URL}{query}&view={view}&page=1"
+                    )
+                )
+                assert ws is not None
+                assert [c.value for c in ws[1]] == EXPECTED_HEADERS, query
+                assert ws.max_row == 1 and ws.max_column == 22, query
+                assert ws.freeze_panes == "A2"
+                assert ws.auto_filter.ref == "A1:V1"

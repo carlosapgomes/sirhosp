@@ -74,6 +74,7 @@ def _make_census_row(
     leito: str = "L01",
     especialidade: str = "",
     captured_at: str = "2026-06-10T08:00:00",
+    tempo_internacao: int | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         captured_at=_dt(captured_at),
@@ -83,6 +84,7 @@ def _make_census_row(
         nome="PACIENTE SINTETICO",
         especialidade=especialidade,
         bed_status=BedStatus.OCCUPIED,
+        tempo_internacao=tempo_internacao,
     )
 
 
@@ -1120,3 +1122,204 @@ class TestCategorizedRefreshHttp:
         assert item.scheduled_date == date(2026, 11, 18)
         content = writer_client.get(filtered).content.decode()
         assert "Data agendada: 18/11/2026" in content
+
+
+@pytest.mark.django_db
+class TestLengthOfStayHttp:
+    """LOS-PEND-S1 R2-R5: display, ordering, preservation (PP-11/PP-12)."""
+
+    def _patient(
+        self,
+        key: str,
+        *,
+        leito: str,
+        tempo: int | None,
+        setor: str = "CLINICA MEDICA",
+        start: str | None = None,
+        description: str | None = None,
+        created_at: datetime | None = None,
+    ) -> Admission:
+        patient = _make_patient(key)
+        admission = _make_admission(patient, f"ADM_{key}", start=start)
+        _make_census_row(
+            key, setor=setor, leito=leito, tempo_internacao=tempo
+        )
+        _make_item(
+            admission,
+            description=description or f"item {key}",
+            created_at=created_at,
+        )
+        return admission
+
+    def _scene(self) -> dict[str, Admission]:
+        return {
+            "zero": self._patient("P_LOS_H0", leito="L01", tempo=0),
+            "one": self._patient("P_LOS_H1", leito="L02", tempo=1),
+            "twelve": self._patient("P_LOS_H12", leito="L03", tempo=12),
+            "unknown": self._patient("P_LOS_HN", leito="L04", tempo=None),
+        }
+
+    def test_both_views_show_duration_next_to_identification(
+        self, reader_client: Client
+    ) -> None:
+        self._scene()
+        for view in ("patients", "items"):
+            response = reader_client.get(f"/pendencias/?view={view}")
+            assert response.status_code == 200
+            content = response.content.decode()
+            assert "Tempo de internação: 0 dias" in content, view
+            assert "Tempo de internação: 1 dia" in content, view
+            assert "Tempo de internação: 12 dias" in content, view
+            assert "Tempo de internação: Não informado" in content, view
+            # Open-time column keeps its own meaning/label.
+            assert "Tempo em aberto" in content, view
+            _assert_private_no_store(response)
+
+    def test_duration_appears_before_current_unit_in_patients_view(
+        self, reader_client: Client
+    ) -> None:
+        self._scene()
+        content = reader_client.get("/pendencias/").content.decode()
+        name_at = content.index("P_LOS_H12")
+        duration_at = content.index("Tempo de internação: 12 dias", name_at)
+        unit_at = content.index("Unidade atual:", duration_at)
+        assert name_at < duration_at < unit_at
+
+    def test_fallback_duration_shown_from_admission_date(
+        self, reader_client: Client
+    ) -> None:
+        # Census without a valid value; admission 3 local days before the
+        # frozen census-day request clock is not fixed here, so use the
+        # census priority path plus a known fallback via mocked now.
+        from unittest.mock import patch
+
+        from apps.pending_items import views_aggregate
+
+        patient = _make_patient("P_LOS_HFB")
+        admission = _make_admission(
+            patient, "ADM_P_LOS_HFB", start="2026-06-17T08:00:00"
+        )
+        _make_census_row("P_LOS_HFB", tempo_internacao=None)
+        _make_item(admission, description="fallback")
+        with patch.object(
+            views_aggregate.timezone, "now",
+            return_value=_dt("2026-06-20T12:00:00"),
+        ):
+            content = reader_client.get("/pendencias/").content.decode()
+        assert "Tempo de internação: 3 dias" in content
+
+    def test_new_ordering_options_rendered_and_selected(
+        self, reader_client: Client
+    ) -> None:
+        self._scene()
+        for value, label in (
+            ("internacao_asc", "Tempo de internação crescente"),
+            ("internacao_desc", "Tempo de internação decrescente"),
+        ):
+            content = reader_client.get(
+                f"/pendencias/?ordenar={value}"
+            ).content.decode()
+            assert f'value="{value}"' in content
+            assert label in content
+            assert f'value="{value}" selected' in content
+            assert 'value="tempo_asc"' in content  # old options preserved
+            assert "Tempo em aberto crescente" in content
+
+    def _prontuario_order(self, url: str, reader_client: Client) -> list[str]:
+        import re
+
+        content = reader_client.get(url).content.decode()
+        return re.findall(r"Registro (P_LOS_[A-Z0-9]+)", content)
+
+    def test_numeric_ordering_both_views_nulls_last(
+        self, reader_client: Client
+    ) -> None:
+        self._patient("P_LOS_O100", leito="L01", tempo=100)
+        self._patient("P_LOS_O2", leito="L02", tempo=2)
+        self._patient("P_LOS_ON", leito="L03", tempo=None)
+        self._patient("P_LOS_O10", leito="L04", tempo=10)
+        self._patient("P_LOS_O0", leito="L05", tempo=0)
+        asc = ["P_LOS_O0", "P_LOS_O2", "P_LOS_O10", "P_LOS_O100", "P_LOS_ON"]
+        desc = ["P_LOS_O100", "P_LOS_O10", "P_LOS_O2", "P_LOS_O0", "P_LOS_ON"]
+        for view in ("patients", "items"):
+            assert self._prontuario_order(
+                f"/pendencias/?view={view}&ordenar=internacao_asc",
+                reader_client,
+            ) == asc, view
+            assert self._prontuario_order(
+                f"/pendencias/?view={view}&ordenar=internacao_desc",
+                reader_client,
+            ) == desc, view
+
+    def test_ordering_applies_before_pagination_groups_intact(
+        self, reader_client: Client
+    ) -> None:
+        total = AGGREGATE_PER_PAGE + 5
+        admissions: dict[int, Admission] = {}
+        for index in range(total):
+            key = f"P_LOS_PG{index:02d}"
+            admissions[index] = self._patient(
+                key, leito=f"L{index:02d}", tempo=total - index
+            )
+            _make_item(
+                admissions[index], description=f"extra {key}"
+            )
+        page1 = reader_client.get(
+            "/pendencias/?ordenar=internacao_asc"
+        ).content.decode()
+        # Ascending starts at the smallest stay (last default leito).
+        assert f"item P_LOS_PG{total - 1:02d}" in page1
+        import re
+
+        groups = re.findall(r'data-testid="patient-group-(\d+)"', page1)
+        assert len(groups) == AGGREGATE_PER_PAGE
+        assert "extra P_LOS_PG24" in page1  # group not split across pages
+        page2 = reader_client.get(
+            "/pendencias/?ordenar=internacao_asc&page=2"
+        ).content.decode()
+        assert "item P_LOS_PG00" in page2
+        assert "item P_LOS_PG24" not in page2
+        assert "ordenar=internacao_asc" in page2  # pagination preserves it
+
+    def test_mode_switch_pagination_and_export_links_preserve(
+        self, reader_client: Client
+    ) -> None:
+        self._patient("P_LOS_K1", leito="L01", tempo=3, setor="UTI")
+        self._patient("P_LOS_K2", leito="L02", tempo=9, setor="UTI")
+        self._patient("P_LOS_K3", leito="L03", tempo=1, setor="ENFERMARIA")
+        url = "/pendencias/?unidade=UTI&ordenar=internacao_desc"
+        content = reader_client.get(url).content.decode()
+        assert "P_LOS_K3" not in content  # filter still applies
+        assert content.index("P_LOS_K2") < content.index("P_LOS_K1")
+        assert "view=items" in content and "ordenar=internacao_desc" in content
+        assert "unidade=UTI" in content
+        assert "/pendencias/export.xlsx?" in content
+        export_href = content.split("/pendencias/export.xlsx?")[1].split('"')[0]
+        assert "ordenar=internacao_desc" in export_href
+        assert "unidade=UTI" in export_href
+        # Switching view keeps filter + ordering and the same selection.
+        items_content = reader_client.get(
+            "/pendencias/?view=items&unidade=UTI&ordenar=internacao_desc"
+        ).content.decode()
+        assert "view=patients" in items_content
+        assert "ordenar=internacao_desc" in items_content
+        assert "P_LOS_K3" not in items_content
+
+    def test_indicators_ignore_length_of_stay_and_unknowns(
+        self, reader_client: Client
+    ) -> None:
+        base = timezone.now()
+        self._patient(
+            "P_LOS_I1", leito="L01", tempo=100,
+            created_at=base - timedelta(days=2),
+        )
+        self._patient(
+            "P_LOS_I2", leito="L02", tempo=None,
+            created_at=base - timedelta(days=8),
+        )
+        response = reader_client.get("/pendencias/?ordenar=internacao_asc")
+        assert response.status_code == 200
+        indicators = response.context["indicators"]
+        assert indicators.patient_count == 2
+        assert indicators.mean_days == pytest.approx(5.0)
+        assert indicators.max_days == pytest.approx(8.0)

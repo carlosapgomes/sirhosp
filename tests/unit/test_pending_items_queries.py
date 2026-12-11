@@ -100,6 +100,7 @@ def _make_census_row(
     leito: str = "L01",
     especialidade: str = "",
     captured_at: str = "2026-06-10T08:00:00",
+    tempo_internacao: int | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         captured_at=_dt(captured_at),
@@ -109,6 +110,7 @@ def _make_census_row(
         nome="PACIENTE SINTETICO",
         especialidade=especialidade,
         bed_status=BedStatus.OCCUPIED,
+        tempo_internacao=tempo_internacao,
     )
 
 
@@ -1062,3 +1064,292 @@ class TestQueryBudget:
         big_cost = self._panel_cost()
         assert small_cost > 0
         assert big_cost <= small_cost
+
+
+@pytest.mark.django_db
+class TestLengthOfStayResolution:
+    """LOS-PEND-S1 R1: one duration per occupation (PP-11/D1)."""
+
+    def _scene(
+        self,
+        key: str,
+        *,
+        tempo: int | None = None,
+        start: str | None = "2026-06-01T08:00:00",
+        captured_at: str = "2026-06-10T08:00:00",
+    ) -> Admission:
+        patient = _make_patient(key)
+        admission = _make_admission(patient, f"ADM_{key}", start=start)
+        _make_census_row(
+            key, tempo_internacao=tempo, captured_at=captured_at
+        )
+        _make_item(admission, description=f"item {key}")
+        return admission
+
+    def _los(self, admission: Admission, now: datetime = NOW) -> int | None:
+        cut = resolve_current_cut(now=now)
+        return cut.occupations[admission.pk].length_of_stay_days
+
+    def test_census_value_wins_over_admission_date(self, db: object) -> None:
+        admission = self._scene("P_LOS_1", tempo=7)
+        assert self._los(admission) == 7
+
+    def test_zero_census_is_known_not_absence(self, db: object) -> None:
+        admission = self._scene("P_LOS_2", tempo=0)
+        assert self._los(admission) == 0
+
+    def test_missing_census_falls_back_to_admission_civil_date(
+        self, db: object
+    ) -> None:
+        admission = self._scene("P_LOS_3", tempo=None)
+        assert self._los(admission) == 19
+
+    def test_negative_census_falls_back(self, db: object) -> None:
+        admission = self._scene("P_LOS_4", tempo=-3)
+        assert self._los(admission) == 19
+
+    def test_missing_admission_date_is_unknown(self, db: object) -> None:
+        admission = self._scene("P_LOS_5", tempo=None, start=None)
+        assert self._los(admission) is None
+
+    def test_future_admission_date_is_unknown_not_negative(
+        self, db: object
+    ) -> None:
+        admission = self._scene(
+            "P_LOS_6", tempo=None, start="2026-06-21T08:00:00"
+        )
+        assert self._los(admission) is None
+
+    def test_negative_census_and_future_admission_is_unknown(
+        self, db: object
+    ) -> None:
+        admission = self._scene(
+            "P_LOS_7", tempo=-1, start="2026-06-21T08:00:00"
+        )
+        assert self._los(admission) is None
+
+    def test_old_photo_value_never_replaces_current_photo(
+        self, db: object
+    ) -> None:
+        patient = _make_patient("P_LOS_8")
+        admission = _make_admission(patient, "ADM_P_LOS_8")
+        _make_census_row(
+            "P_LOS_8", captured_at="2026-06-09T08:00:00",
+            tempo_internacao=99,
+        )
+        _make_census_row(
+            "P_LOS_8", captured_at="2026-06-10T08:00:00",
+            tempo_internacao=5,
+        )
+        _make_item(admission, description="foto atual")
+        assert self._los(admission) == 5
+
+    def test_repeated_occupation_uses_first_row_once(self, db: object) -> None:
+        patient = _make_patient("P_LOS_9")
+        admission = _make_admission(patient, "ADM_P_LOS_9")
+        _make_census_row("P_LOS_9", tempo_internacao=3)
+        _make_census_row("P_LOS_9", tempo_internacao=99)
+        _make_item(admission, description="unica")
+        cut = resolve_current_cut(now=NOW)
+        assert list(cut.occupations) == [admission.pk]
+        assert cut.occupations[admission.pk].length_of_stay_days == 3
+        assert _filtered_descriptions() == ["unica"]
+
+    def test_fallback_uses_current_episode_not_previous(
+        self, db: object
+    ) -> None:
+        patient = _make_patient("P_LOS_10")
+        old = _make_admission(
+            patient, "ADM_P_LOS_10_OLD", start="2026-04-01T08:00:00",
+            end="2026-04-10T10:00:00",
+        )
+        current = _make_admission(
+            patient, "ADM_P_LOS_10_NEW", start="2026-06-15T08:00:00"
+        )
+        _make_census_row("P_LOS_10", tempo_internacao=None)
+        _make_item(current, description="atual")
+        _make_item(old, description="antigo")
+        assert self._los(current) == 5
+
+    def test_ambiguous_occupation_stays_excluded(self, db: object) -> None:
+        patient = _make_patient("P_LOS_11")
+        admission = _make_admission(patient, "ADM_P_LOS_11")
+        _make_census_row("P_LOS_11", setor="UTI", leito="U01", tempo_internacao=4)
+        _make_census_row(
+            "P_LOS_11", setor="ENFERMARIA", leito="E02", tempo_internacao=4
+        )
+        _make_item(admission, description="ambigua")
+        assert resolve_current_cut(now=NOW).occupations == {}
+
+    def test_helper_uses_local_civil_dates_at_timezone_boundary(
+        self, db: object
+    ) -> None:
+        from apps.pending_items.queries import resolve_length_of_stay_days
+
+        utc = ZoneInfo("UTC")
+        boundary_now = datetime(2026, 6, 20, 0, 30, tzinfo=TZ)
+        # 01:00Z on Jun 19 is 22:00 local on Jun 18: local diff is 2 days,
+        # while the UTC calendar diff would be only 1.
+        admitted = datetime(2026, 6, 19, 1, 0, tzinfo=utc)
+        assert resolve_length_of_stay_days(None, admitted, boundary_now) == 2
+        # 02:30Z on Jun 20 is 23:30 local on Jun 19: local diff is 1 day,
+        # while the UTC calendar diff would be 0.
+        admitted_late_local = datetime(2026, 6, 20, 2, 30, tzinfo=utc)
+        assert (
+            resolve_length_of_stay_days(None, admitted_late_local, boundary_now)
+            == 1
+        )
+        assert resolve_length_of_stay_days(0, admitted, boundary_now) == 0
+        assert resolve_length_of_stay_days(-2, None, boundary_now) is None
+        assert (
+            resolve_length_of_stay_days(
+                None, datetime(2026, 6, 21, 12, 0, tzinfo=TZ), boundary_now
+            )
+            is None
+        )
+
+
+@pytest.mark.django_db
+class TestLengthOfStayOrdering:
+    """LOS-PEND-S1 R3/R5: numeric order, nulls last, stable ties (PP-12)."""
+
+    # (suffix, leito, census tempo) in default leito order.
+    _ROWS = [
+        ("L01", 100),
+        ("L02", 2),
+        ("L03", None),
+        ("L04", 0),
+        ("L05", 10),
+        ("L06", 2),
+        ("L07", None),
+    ]
+
+    def _scene(self) -> dict[str, Admission]:
+        admissions: dict[str, Admission] = {}
+        for index, (leito, tempo) in enumerate(self._ROWS, start=1):
+            key = f"P_LOSO_{index}"
+            patient = _make_patient(key)
+            admission = _make_admission(patient, f"ADM_{key}", start=None)
+            _make_census_row(key, leito=leito, tempo_internacao=tempo)
+            _make_item(
+                admission, description=f"item-{leito}",
+                created_at=NOW - timedelta(days=index),
+            )
+            admissions[leito] = admission
+        # Second item for the tied L02 patient, created later than the first.
+        _make_item(
+            admissions["L02"], description="item-L02-b",
+            created_at=NOW - timedelta(hours=1),
+        )
+        return admissions
+
+    def _ordered_items(self, ordering: str) -> list[str]:
+        cut = resolve_current_cut(now=NOW)
+        filters, error = parse_aggregate_filters(
+            _params(f"ordenar={ordering}")
+        )
+        assert error is None
+        assert filters.ordering == ordering
+        items = sort_aggregate_items(
+            list(base_current_items(cut)), cut, filters, NOW
+        )
+        return [item.description for item in items]
+
+    def test_parse_accepts_new_orderings(self, db: object) -> None:
+        for value in ("internacao_asc", "internacao_desc"):
+            filters, error = parse_aggregate_filters(
+                _params(f"ordenar={value}")
+            )
+            assert error is None
+            assert filters.ordering == value
+
+    def test_numeric_ascending_nulls_last_stable_ties(self, db: object) -> None:
+        self._scene()
+        assert self._ordered_items("internacao_asc") == [
+            "item-L04", "item-L02", "item-L02-b", "item-L06",
+            "item-L05", "item-L01", "item-L03", "item-L07",
+        ]
+
+    def test_numeric_descending_nulls_last_stable_ties(self, db: object) -> None:
+        self._scene()
+        assert self._ordered_items("internacao_desc") == [
+            "item-L01", "item-L05", "item-L02", "item-L02-b", "item-L06",
+            "item-L04", "item-L03", "item-L07",
+        ]
+
+    def _ordered_groups(self, ordering: str) -> list[tuple[str, list[str]]]:
+        cut = resolve_current_cut(now=NOW)
+        filters, error = parse_aggregate_filters(
+            _params(f"ordenar={ordering}")
+        )
+        assert error is None
+        items = list(base_current_items(cut))
+        groups = sort_patient_groups(group_by_patient(items, cut), filters, NOW)
+        return [
+            (group.occupation.leito, [i.description for i in group.items])
+            for group in groups
+        ]
+
+    def test_groups_asc_keep_items_together_in_creation_order(
+        self, db: object
+    ) -> None:
+        self._scene()
+        assert self._ordered_groups("internacao_asc") == [
+            ("L04", ["item-L04"]),
+            ("L02", ["item-L02", "item-L02-b"]),
+            ("L06", ["item-L06"]),
+            ("L05", ["item-L05"]),
+            ("L01", ["item-L01"]),
+            ("L03", ["item-L03"]),
+            ("L07", ["item-L07"]),
+        ]
+
+    def test_groups_desc_nulls_last_and_items_keep_creation_order(
+        self, db: object
+    ) -> None:
+        self._scene()
+        assert self._ordered_groups("internacao_desc") == [
+            ("L01", ["item-L01"]),
+            ("L05", ["item-L05"]),
+            ("L02", ["item-L02", "item-L02-b"]),
+            ("L06", ["item-L06"]),
+            ("L04", ["item-L04"]),
+            ("L03", ["item-L03"]),
+            ("L07", ["item-L07"]),
+        ]
+
+    def test_old_open_time_orderings_keep_their_meaning(self, db: object) -> None:
+        # L01 item is 1 day old, L07 is 7 days old: tempo order follows
+        # pending age, never the length of stay.
+        self._scene()
+        assert self._ordered_items("tempo_asc")[0] == "item-L02-b"
+        assert self._ordered_items("tempo_desc")[0] == "item-L07"
+
+    def test_more_than_one_page_of_groups_orders_globally(self, db: object) -> None:
+        from apps.pending_items.queries import AGGREGATE_PER_PAGE
+
+        total = AGGREGATE_PER_PAGE + 5
+        for index in range(total):
+            key = f"P_LOSP_{index:02d}"
+            patient = _make_patient(key)
+            admission = _make_admission(patient, f"ADM_{key}", start=None)
+            _make_census_row(
+                key, leito=f"L{index:02d}",
+                tempo_internacao=total - index,
+            )
+            _make_item(admission, description=f"pagina-{index:02d}")
+        cut = resolve_current_cut(now=NOW)
+        filters, error = parse_aggregate_filters(
+            _params("ordenar=internacao_asc")
+        )
+        assert error is None
+        items = list(base_current_items(cut))
+        groups = sort_patient_groups(group_by_patient(items, cut), filters, NOW)
+        assert len(groups) == total
+        assert [g.occupation.leito for g in groups] == [
+            f"L{index:02d}" for index in reversed(range(total))
+        ]
+        ordered_items = sort_aggregate_items(items, cut, filters, NOW)
+        assert [i.description for i in ordered_items] == [
+            f"pagina-{index:02d}" for index in reversed(range(total))
+        ]

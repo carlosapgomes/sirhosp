@@ -3,9 +3,9 @@
 Any authenticated user downloads every item of the shared conservative
 cut — filters and per-item ordering apply, only view mode and
 pagination are ignored. One row per item in its current state, the
-exact 23 PP-08 columns with the item/admission ids and the structured
-details, literal text cells, native date cells, no history and no
-server-side file. ``Cache-Control: private, no-store`` on every
+exact 22 PP-08 columns with the resolved length of stay and the
+structured details, literal text cells, native date cells, no history
+and no server-side file. ``Cache-Control: private, no-store`` on every
 response; GET never mutates (a count-only log line carries no clinical
 payload).
 """
@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 def aggregate_export(request: HttpRequest) -> HttpResponse:
     """Download the filtered cut as XLSX, ignoring mode and page."""
     now = timezone.now()
-    cut = resolve_current_cut()
+    cut = resolve_current_cut(now=now)
     filters, filter_error = parse_aggregate_filters(request.GET)
     if filter_error is None:
         items = apply_time_bounds(
@@ -80,10 +80,9 @@ def aggregate_export(request: HttpRequest) -> HttpResponse:
         )
         rows.append(
             [
-                item.pk,
-                item.admission_id,
                 occupation.prontuario,
                 occupation.patient_name,
+                occupation.length_of_stay_days,
                 occupation.setor,
                 occupation.leito,
                 first_units.get(

@@ -138,6 +138,8 @@
           <option value=""{% if not request.GET.ordenar %} selected{% endif %}>Padrão (unidade/leito/paciente)</option>
           <option value="tempo_asc"{% if request.GET.ordenar == "tempo_asc" %} selected{% endif %}>Tempo em aberto crescente</option>
           <option value="tempo_desc"{% if request.GET.ordenar == "tempo_desc" %} selected{% endif %}>Tempo em aberto decrescente</option>
+          <option value="internacao_asc"{% if request.GET.ordenar == "internacao_asc" %} selected{% endif %}>Tempo de internação crescente</option>
+          <option value="internacao_desc"{% if request.GET.ordenar == "internacao_desc" %} selected{% endif %}>Tempo de internação decrescente</option>
         </select>
       </div>
       <div class="col-6 col-md-3">
@@ -180,7 +182,8 @@
           <a href="{{ group.admission_url }}" class="btn btn-outline-secondary btn-sm">Abrir episódio</a>
         </div>
         <div class="small text-muted mt-1">
-          Unidade atual: <strong>{{ group.setor }}</strong> · Leito <strong>{{ group.leito }}</strong>
+          Tempo de internação: {% if group.length_of_stay_days is None %}Não informado{% elif group.length_of_stay_days == 1 %}1 dia{% else %}{{ group.length_of_stay_days }} dias{% endif %}
+          · Unidade atual: <strong>{{ group.setor }}</strong> · Leito <strong>{{ group.leito }}</strong>
           · Especialidade: <strong>{{ group.esp_sigla }}{% if group.esp_nome != group.esp_sigla %} — {{ group.esp_nome }}{% endif %}</strong>
           · Primeira unidade de internação: <strong>{{ group.first_unit }}</strong>
           · Entrada: {{ group.entry|date:"d/m/Y H:i"|default:"—" }}
@@ -292,6 +295,7 @@
                 <td>
                   <strong>{{ row.patient_name }}</strong><br>
                   <span class="small text-muted">Registro {{ row.prontuario }}</span><br>
+                  <span class="small text-muted">Tempo de internação: {% if row.length_of_stay_days is None %}Não informado{% elif row.length_of_stay_days == 1 %}1 dia{% else %}{{ row.length_of_stay_days }} dias{% endif %}</span><br>
                   <a href="{{ row.admission_url }}" class="small">Abrir episódio</a>
                 </td>
                 <td>{{ row.setor }} / {{ row.leito }}</td>

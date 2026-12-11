@@ -2,13 +2,15 @@
 
 Pure serialization: the view selects rows through the shared S3 queries
 and this module formats them into an in-memory workbook. The workbook
-has the exact 23 PP-08 columns, one row per pending item in its current
+has the exact 22 PP-08 columns (LOS-PEND-S2: no technical ids, length
+of stay after Nome), one row per pending item in its current
 state and no history. Text is always a literal string cell
 (``data_type == 's'``), so formula-looking content (``=``, ``+``, ``-``,
 ``@``) can never execute; dates and instants are native date cells (the
 instants converted to the institutional timezone and stored without
-timezone, the civil dates untouched); ids stay numeric and the patient
-registration stays text so its leading zeros survive.
+timezone, the civil dates untouched); length of stay stays a native
+integer (blank when unknown) and the patient registration stays text
+so its leading zeros survive.
 """
 
 from __future__ import annotations
@@ -29,10 +31,9 @@ if TYPE_CHECKING:
     from apps.pending_items.models import PendingItem
 
 EXPORT_HEADERS: tuple[str, ...] = (
-    "ID da pendência",
-    "ID da internação",
     "Registro",
     "Nome",
+    "Tempo de internação (dias)",
     "Unidade atual",
     "Leito",
     "Primeira unidade de internação",
@@ -160,8 +161,9 @@ def _detail_boolean(value: object) -> str:
 def _write_cell(cell, value: object) -> None:
     """Write one typed value, keeping every text cell literal.
 
-    Text never becomes a formula, dates stay native date cells, ids stay
-    numeric and an absent value stays an empty cell.
+    Text never becomes a formula, dates stay native date cells, the
+    length of stay stays a native integer and an absent value stays an
+    empty cell.
     """
     if value is None:
         cell.value = None
