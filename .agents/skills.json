@@ -1,0 +1,27 @@
+{
+  "entries": [
+    {
+      "path": ".pi/skills",
+      "include_only": [
+        "adr-generator",
+        "changelog-updater",
+        "classify-change-risk",
+        "django-insights",
+        "openspec-archive-change",
+        "openspec-bulk-archive-change",
+        "openspec-continue-change",
+        "openspec-explore",
+        "openspec-ff-change",
+        "openspec-new-change",
+        "openspec-onboard",
+        "openspec-propose",
+        "openspec-sync-specs",
+        "openspec-update-change",
+        "openspec-verify-change",
+        "release-evidence-pack-generator",
+        "suggest-adr",
+        "verify-sirhosp"
+      ]
+    }
+  ]
+}

@@ -21,6 +21,7 @@ dependencies = [
 [dependency-groups]
 dev = [
   "django-stubs>=5.2.0",
+  "import-linter>=2.17",
   "mypy>=1.15.0,<1.20.0",
   "pytest>=8.3.5",
   "pytest-asyncio>=1.3.0",
@@ -48,7 +49,30 @@ target-version = "py312"
 exclude = [".git", ".venv", ".pi", ".codex", "openspec", "apps/*/migrations/"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B"]
+select = [
+    "E",
+    "F",
+    "I",
+    "B",
+    "DJ",
+    "DTZ002",
+    "DTZ003",
+    "DTZ004",
+    "DTZ005",
+    "DTZ006",
+    "DTZ012",
+    "TID",
+]
+ignore = [
+    "DJ001",  # nullable CharField usado intencionalmente em modelos existentes
+    "DJ012",  # ordenação estilística de corpo de model
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.utcnow".msg = "Use django.utils.timezone.now() (aware)."
+"datetime.datetime.utcfromtimestamp".msg = "Use datetime.fromtimestamp(..., tz=datetime.UTC)."
+"celery".msg = "Fase 1 usa PostgreSQL + systemd (ADR-0001); Celery exige ADR/OpenSpec explícita."
+"redis".msg = "Fase 1 usa PostgreSQL + systemd (ADR-0001); Redis exige ADR/OpenSpec explícita."
 
 [tool.mypy]
 python_version = "3.12"
@@ -60,3 +84,102 @@ exclude = ["(^|/)(\\.pi|\\.codex|openspec|\\.venv)(/|$)"]
 
 [tool.django-stubs]
 django_settings_module = "config.settings"
+
+[tool.importlinter]
+root_packages = ["apps", "config"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Domain and ingestion apps must not depend on web portal or upstream API"
+type = "forbidden"
+source_modules = [
+    "apps.accounts",
+    "apps.admissions",
+    "apps.census",
+    "apps.clinical_docs",
+    "apps.core",
+    "apps.deaths",
+    "apps.discharges",
+    "apps.ingestion",
+    "apps.patients",
+    "apps.pending_items",
+    "apps.search",
+    "apps.statistics_reports",
+    "apps.summaries",
+]
+forbidden_modules = [
+    "apps.services_portal",
+    "apps.upstream_api",
+]
+
+[[tool.importlinter.contracts]]
+name = "Playwright stays directly encapsulated inside ingestion"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "apps.accounts",
+    "apps.admissions",
+    "apps.census",
+    "apps.clinical_docs",
+    "apps.core",
+    "apps.deaths",
+    "apps.discharges",
+    "apps.patients",
+    "apps.pending_items",
+    "apps.search",
+    "apps.services_portal",
+    "apps.statistics_reports",
+    "apps.summaries",
+    "apps.upstream_api",
+]
+forbidden_modules = ["playwright"]
+
+[[tool.importlinter.contracts]]
+name = "OpenAI SDK stays directly encapsulated inside summaries"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "apps.accounts",
+    "apps.admissions",
+    "apps.census",
+    "apps.clinical_docs",
+    "apps.core",
+    "apps.deaths",
+    "apps.discharges",
+    "apps.ingestion",
+    "apps.patients",
+    "apps.pending_items",
+    "apps.search",
+    "apps.services_portal",
+    "apps.statistics_reports",
+    "apps.upstream_api",
+]
+forbidden_modules = ["openai"]
+
+[[tool.importlinter.contracts]]
+name = "Production apps must never import laboratory research code"
+type = "forbidden"
+source_modules = ["apps", "config"]
+forbidden_modules = ["research"]
+
+[[tool.importlinter.contracts]]
+name = "Leaf clinical_docs and accounts apps stay independent of higher apps"
+type = "forbidden"
+source_modules = [
+    "apps.clinical_docs",
+    "apps.accounts",
+]
+forbidden_modules = [
+    "apps.admissions",
+    "apps.census",
+    "apps.deaths",
+    "apps.discharges",
+    "apps.ingestion",
+    "apps.patients",
+    "apps.pending_items",
+    "apps.search",
+    "apps.services_portal",
+    "apps.statistics_reports",
+    "apps.summaries",
+    "apps.upstream_api",
+]
