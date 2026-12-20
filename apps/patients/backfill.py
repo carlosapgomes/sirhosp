@@ -41,7 +41,7 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Optional, Union
 
 from django.db import transaction
@@ -79,12 +79,18 @@ from apps.patients.reconciliation import (
     EVIDENCE_SOURCE_DEATH_RECORD,
     EVIDENCE_SOURCE_DISCHARGE_RECORD,
     DischargeExitEvidence,
+    DischargeMatchDecision,
+    apply_discharge_exit,
     backfill_batch_payload,
     current_backfill_payload,
     decide_discharge_match,
     reverse_reconciliation,
 )
-from apps.patients.services import TZ_ADMISSION_IDENTITY
+from apps.patients.services import (
+    MATCH_UNIQUE_LOCAL_DATE,
+    TZ_ADMISSION_IDENTITY,
+    _bahia_day_bounds,
+)
 
 COHORT_DUPLICATES = "duplicates"
 COHORT_DISCHARGES = "discharges"
@@ -103,6 +109,9 @@ KIND_MERGE_OPERATION = "merge_operation"
 REASON_MIRROR_EXIT = "mirror_exit"
 """Audit reason_code of mirror-exit provenance events (design D2)."""
 
+REASON_OPERATOR_RESOLVED_AMBIGUOUS = "operator_resolved_ambiguous"
+"""Audit reason_code for operator-resolved same-day duplicate discharges."""
+
 FIRST_APPLY_CAP = 50
 """First authorized canary: at most 50 items when no backfill batch exists."""
 
@@ -117,6 +126,21 @@ of every merge audit it creates. Those batches belong to a different
 operation with its own five/twenty cap: they must never count as historical
 backfill batches nor raise :func:`current_apply_cap`.
 """
+
+AMBIGUOUS_DUPLICATE_BACKFILL_OPERATION = (
+    "resolve-ambiguous-duplicate-discharges"
+)
+"""Fixed provenance operation identifier of operator-resolved duplicate exits."""
+
+VARIANT_PENDING_DISCHARGE = "variant_a"
+VARIANT_MIRROR_EXIT_TWIN = "variant_b"
+
+AMBIGUOUS_EXCL_TWIN_SHAPE = "ambiguous_twin_shape"
+AMBIGUOUS_EXCL_MISSING_DISCHARGE = "missing_discharge_record"
+AMBIGUOUS_EXCL_MULTIPLE_DISCHARGES = "multiple_discharge_records"
+AMBIGUOUS_EXCL_MISSING_SAIDA_EM = "missing_saida_em"
+AMBIGUOUS_EXCL_INVALID_EXIT = "invalid_exit_datetime"
+AMBIGUOUS_EXCL_INCOMPATIBLE_STATUS = "incompatible_discharge_status"
 
 REVIEW_MULTIPLE_EPISODES = "multiple_episodes"
 REVIEW_PAIR_SHAPE = "pair_shape"
@@ -166,13 +190,17 @@ class BackfillRollbackConflict(BackfillRollbackError):
 
 
 def _historical_backfill_payload(prefix: str) -> Q:
-    """Rows whose provenance payload lacks the stale-pair operation marker.
+    """Rows whose provenance payload belongs to the general backfill cap.
 
     Historical payloads (``backfill.batch_uuid``/``item_order`` only) keep
-their previous interpretation: a missing ``operation`` key still counts.
+    their previous interpretation: a missing ``operation`` key still counts.
     """
+    excluded_operations = (
+        STALE_PAIR_BACKFILL_OPERATION,
+        AMBIGUOUS_DUPLICATE_BACKFILL_OPERATION,
+    )
     return Q(**{f"{prefix}__operation__isnull": True}) | ~Q(
-        **{f"{prefix}__operation": STALE_PAIR_BACKFILL_OPERATION}
+        **{f"{prefix}__operation__in": excluded_operations}
     )
 
 
@@ -451,6 +479,24 @@ def _death_candidates() -> tuple[list[DeathItem], dict[str, int]]:
     return items, dict(review)
 
 
+def _has_same_day_open_admission(
+    *, patient: Patient, data_internacao: str
+) -> bool:
+    """True when the patient has a canonical open admission on the local date."""
+    local_date = _parse_admission_date(data_internacao)
+    if local_date is None:
+        return False
+    day_start, day_end = _bahia_day_bounds(
+        datetime.combine(local_date, time.min, tzinfo=TZ_ADMISSION_IDENTITY)
+    )
+    return Admission.objects.filter(
+        patient=patient,
+        discharge_date__isnull=True,
+        admission_date__gte=day_start,
+        admission_date__lt=day_end,
+    ).exists()
+
+
 def _mirror_exit_candidates(
     *,
     exact_claimed_ids: set[int],
@@ -509,6 +555,11 @@ def _mirror_exit_candidates(
             review[f"{COHORT_DISCHARGES}:{REVIEW_MIRROR_AMBIGUOUS}"] += 1
             continue
         if len(closed) == 1:
+            if _has_same_day_open_admission(
+                patient=patient, data_internacao=record.data_internacao
+            ):
+                review[f"{COHORT_DISCHARGES}:{REVIEW_MIRROR_AMBIGUOUS}"] += 1
+                continue
             items.append(MirrorExitItem(record_id=record.pk))
     items.sort(key=lambda item: item.record_id)
     return items, dict(review)
@@ -600,7 +651,9 @@ def _mirror_exit_anchor(record: DischargeRecord) -> Optional[Admission]:
             discharge_date__gte=alta,
         ).order_by("admission_date", "pk")
     )
-    if len(closed) == 1:
+    if len(closed) == 1 and not _has_same_day_open_admission(
+        patient=patient, data_internacao=record.data_internacao
+    ):
         return closed[0]
     return None
 
@@ -858,6 +911,36 @@ def _restore_death_exit_evidence(*, event: ReconciliationEvent) -> None:
     )
 
 
+def _restore_operator_resolved_evidence(*, event: ReconciliationEvent) -> None:
+    """Restore Variant A discharge evidence on rollback; leave Variant B intact.
+
+    Variant A records ``evidence_prior_status="pending"`` because it
+    transitioned the ``DischargeRecord`` from ``pending`` to ``reconciled``
+    on ``O``. Variant B leaves the ``DischargeRecord`` linked to ``C`` via
+    ``mirror_exit`` and omits ``evidence_prior_status``, so rollback
+    reopens ``O`` without disturbing the pre-existing ``mirror_exit`` row.
+    """
+    if event.reason_code != REASON_OPERATOR_RESOLVED_AMBIGUOUS:
+        return
+    if event.source_kind != EVIDENCE_SOURCE_DISCHARGE_RECORD:
+        return
+    prior_status = event.details_json.get(EVIDENCE_PRIOR_STATUS_DETAILS_KEY)
+    if prior_status != RECONCILIATION_STATUS_PENDING:
+        return
+    record = DischargeRecord.objects.filter(pk=event.source_id).first()
+    if record is None or record.admission_id != event.admission_id:
+        raise BackfillRollbackConflict(
+            f"Operator-resolved evidence {event.source_id} diverged; "
+            "rollback aborted with zero writes."
+        )
+    record.admission = None
+    record.reconciliation_status = RECONCILIATION_STATUS_PENDING
+    record.reconciled_at = None
+    record.save(
+        update_fields=["admission", "reconciliation_status", "reconciled_at"]
+    )
+
+
 def rollback_backfill_batch(*, batch_uuid: uuid.UUID) -> BatchRollbackResult:
     """Reverse a whole backfill batch atomically in reverse item order.
 
@@ -897,6 +980,7 @@ def rollback_backfill_batch(*, batch_uuid: uuid.UUID) -> BatchRollbackResult:
                     reverse_reconciliation(event=item.event)
                     _restore_mirror_exit_evidence(event=item.event)
                     _restore_death_exit_evidence(event=item.event)
+                    _restore_operator_resolved_evidence(event=item.event)
             reversed_counts[item.kind] += 1
     return BatchRollbackResult(
         batch_uuid=batch_uuid,
@@ -936,6 +1020,7 @@ def rollback_single_operation(
             reverse_reconciliation(event=event)
             _restore_mirror_exit_evidence(event=event)
             _restore_death_exit_evidence(event=event)
+            _restore_operator_resolved_evidence(event=event)
         return OperationRollbackResult(kind=KIND_RECONCILIATION_EVENT)
     if merge_operation is not None:
         rollback_admission_merge(operation=merge_operation)
@@ -943,4 +1028,406 @@ def rollback_single_operation(
     raise BackfillRollbackNotFound(
         "No reconciliation event or merge operation resolves for the "
         "given operation UUID."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Operator resolution of ambiguous duplicate discharges (Variants A & B)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AmbiguousDuplicateItem:
+    """One eligible open admission paired with a same-day closed twin."""
+
+    order: int
+    variant: str
+    open_admission_id: int
+    closed_admission_id: int
+    discharge_record_id: int
+    patient_id: int
+    source_system: str
+    local_admission_date: date
+
+
+@dataclass(frozen=True)
+class AmbiguousDuplicatePlan:
+    """Pure plan for resolve_ambiguous_duplicate_discharges."""
+
+    limit: Optional[int]
+    eligible: int
+    variant_a: int
+    variant_b: int
+    excluded: int
+    exclusions: dict[str, int]
+    items: tuple[AmbiguousDuplicateItem, ...]
+
+
+@dataclass(frozen=True)
+class AmbiguousDuplicateApplyResult:
+    """Structural outcome of one bounded operator resolution batch."""
+
+    batch_uuid: Optional[uuid.UUID]
+    items: int
+    variant_a: int
+    variant_b: int
+
+
+def _has_live_mirror_exit_event(*, record_id: int, admission_id: int) -> bool:
+    """True when the record has a non-rolled-back mirror_exit event on C."""
+    mirror_uuids = [
+        str(op_uuid)
+        for op_uuid in ReconciliationEvent.objects.filter(
+            source_kind=EVIDENCE_SOURCE_DISCHARGE_RECORD,
+            source_id=record_id,
+            admission_id=admission_id,
+            status=RECONCILIATION_STATUS_RECONCILED,
+            reason_code=REASON_MIRROR_EXIT,
+        ).values_list("operation_uuid", flat=True)
+    ]
+    if not mirror_uuids:
+        return False
+    rolled_back = set(
+        ReconciliationEvent.objects.filter(
+            details_json__rollback_of__in=mirror_uuids
+        ).values_list("details_json__rollback_of", flat=True)
+    )
+    return any(op_uuid not in rolled_back for op_uuid in mirror_uuids)
+
+
+def _classify_discharge_variant(
+    *,
+    record: DischargeRecord,
+    open_adm: Admission,
+    closed_adm: Admission,
+) -> tuple[Optional[str], Optional[str]]:
+    """Return ``(variant, None)`` when eligible or ``(None, reason)``."""
+    saida = record.saida_em
+    if saida is not None and timezone.is_naive(saida):
+        saida = timezone.make_aware(saida)
+    if saida is None:
+        return None, AMBIGUOUS_EXCL_MISSING_SAIDA_EM
+    if open_adm.admission_date is None or saida < open_adm.admission_date:
+        return None, AMBIGUOUS_EXCL_INVALID_EXIT
+    if (
+        record.reconciliation_status == RECONCILIATION_STATUS_PENDING
+        and record.admission_id is None
+    ):
+        return VARIANT_PENDING_DISCHARGE, None
+    if (
+        record.reconciliation_status == RECONCILIATION_STATUS_RECONCILED
+        and record.admission_id == closed_adm.pk
+        and _has_live_mirror_exit_event(
+            record_id=record.pk, admission_id=closed_adm.pk
+        )
+    ):
+        return VARIANT_MIRROR_EXIT_TWIN, None
+    return None, AMBIGUOUS_EXCL_INCOMPATIBLE_STATUS
+
+
+def build_ambiguous_duplicate_plan(
+    *, limit: Optional[int] = None
+) -> AmbiguousDuplicatePlan:
+    """Plan open admissions with a same-day closed twin and matching discharge."""
+    open_admissions = list(
+        Admission.objects.filter(
+            discharge_date__isnull=True,
+            admission_date__isnull=False,
+            source_system="tasy",
+            patient__source_system="tasy",
+        )
+        .select_related("patient")
+        .order_by("pk")
+    )
+    if not open_admissions:
+        return AmbiguousDuplicatePlan(
+            limit=limit,
+            eligible=0,
+            variant_a=0,
+            variant_b=0,
+            excluded=0,
+            exclusions={},
+            items=(),
+        )
+
+    patient_ids = {adm.patient_id for adm in open_admissions}
+    patient_keys = {
+        adm.patient_id: adm.patient.patient_source_key
+        for adm in open_admissions
+    }
+    groups: dict[tuple[int, date], list[Admission]] = defaultdict(list)
+    for adm in Admission.objects.filter(
+        patient_id__in=patient_ids,
+        source_system="tasy",
+        admission_date__isnull=False,
+    ).order_by("pk"):
+        if adm.admission_date is None:
+            continue
+        groups[(adm.patient_id, _bahia_local_date(adm.admission_date))].append(
+            adm
+        )
+
+    discharges_by_key: dict[tuple[str, date], list[DischargeRecord]] = (
+        defaultdict(list)
+    )
+    for record in DischargeRecord.objects.filter(
+        prontuario__in=set(patient_keys.values())
+    ).order_by("pk"):
+        parsed_date = _parse_admission_date(record.data_internacao)
+        if parsed_date is not None:
+            discharges_by_key[(record.prontuario, parsed_date)].append(record)
+
+    candidate_groups: list[
+        tuple[int, int, date, list[Admission], list[Admission]]
+    ] = []
+    for (patient_id, local_date), members in groups.items():
+        open_members = [m for m in members if m.discharge_date is None]
+        closed_members = [m for m in members if m.discharge_date is not None]
+        if not open_members or not closed_members:
+            continue
+        candidate_groups.append(
+            (open_members[0].pk, patient_id, local_date, open_members, closed_members)
+        )
+    candidate_groups.sort(key=lambda entry: entry[0])
+
+    exclusions: dict[str, int] = defaultdict(int)
+    raw_eligible: list[AmbiguousDuplicateItem] = []
+    for _, patient_id, local_date, open_members, closed_members in candidate_groups:
+        if len(open_members) != 1 or len(closed_members) != 1:
+            exclusions[AMBIGUOUS_EXCL_TWIN_SHAPE] += len(open_members)
+            continue
+        open_adm = open_members[0]
+        closed_adm = closed_members[0]
+        matching_records = discharges_by_key.get(
+            (patient_keys[patient_id], local_date), []
+        )
+        if not matching_records:
+            exclusions[AMBIGUOUS_EXCL_MISSING_DISCHARGE] += 1
+            continue
+        if len(matching_records) > 1:
+            exclusions[AMBIGUOUS_EXCL_MULTIPLE_DISCHARGES] += 1
+            continue
+        record = matching_records[0]
+        variant, refusal = _classify_discharge_variant(
+            record=record, open_adm=open_adm, closed_adm=closed_adm
+        )
+        if variant is None:
+            exclusions[refusal or AMBIGUOUS_EXCL_INCOMPATIBLE_STATUS] += 1
+            continue
+        raw_eligible.append(
+            AmbiguousDuplicateItem(
+                order=0,
+                variant=variant,
+                open_admission_id=open_adm.pk,
+                closed_admission_id=closed_adm.pk,
+                discharge_record_id=record.pk,
+                patient_id=patient_id,
+                source_system="tasy",
+                local_admission_date=local_date,
+            )
+        )
+
+    bounded = raw_eligible[:limit] if limit is not None else raw_eligible
+    items = tuple(
+        AmbiguousDuplicateItem(
+            order=idx,
+            variant=item.variant,
+            open_admission_id=item.open_admission_id,
+            closed_admission_id=item.closed_admission_id,
+            discharge_record_id=item.discharge_record_id,
+            patient_id=item.patient_id,
+            source_system=item.source_system,
+            local_admission_date=item.local_admission_date,
+        )
+        for idx, item in enumerate(bounded, start=1)
+    )
+    variant_a = sum(
+        1 for item in raw_eligible if item.variant == VARIANT_PENDING_DISCHARGE
+    )
+    variant_b = sum(
+        1 for item in raw_eligible if item.variant == VARIANT_MIRROR_EXIT_TWIN
+    )
+    return AmbiguousDuplicatePlan(
+        limit=limit,
+        eligible=len(raw_eligible),
+        variant_a=variant_a,
+        variant_b=variant_b,
+        excluded=sum(exclusions.values()),
+        exclusions=dict(exclusions),
+        items=items,
+    )
+
+
+def _revalidate_ambiguous_item_locked(
+    *,
+    item: AmbiguousDuplicateItem,
+) -> tuple[Admission, DischargeRecord, datetime]:
+    """Lock same-day admissions + discharge record and revalidate invariants."""
+    day_start, day_end = _bahia_day_bounds(
+        datetime.combine(
+            item.local_admission_date, time.min, tzinfo=TZ_ADMISSION_IDENTITY
+        )
+    )
+    same_day_canonical = [
+        adm
+        for adm in Admission.all_objects.select_for_update()
+        .filter(
+            patient_id=item.patient_id,
+            source_system=item.source_system,
+            admission_date__gte=day_start,
+            admission_date__lt=day_end,
+        )
+        .order_by("pk")
+        if adm.merged_into_id is None
+    ]
+    open_rows = [adm for adm in same_day_canonical if adm.discharge_date is None]
+    closed_rows = [
+        adm for adm in same_day_canonical if adm.discharge_date is not None
+    ]
+    if len(open_rows) != 1 or len(closed_rows) != 1:
+        raise BackfillItemFailed(
+            f"Ambiguous item {item.open_admission_id} twin shape changed "
+            "under row locks."
+        )
+    locked_open = open_rows[0]
+    locked_closed = closed_rows[0]
+    if (
+        locked_open.pk != item.open_admission_id
+        or locked_closed.pk != item.closed_admission_id
+    ):
+        raise BackfillItemFailed(
+            f"Ambiguous item {item.open_admission_id} twin identities changed "
+            "under row locks."
+        )
+
+    locked_record = (
+        DischargeRecord.objects.select_for_update()
+        .filter(pk=item.discharge_record_id)
+        .first()
+    )
+    patient_key = (
+        Patient.objects.filter(pk=item.patient_id)
+        .values_list("patient_source_key", flat=True)
+        .first()
+    )
+    if (
+        locked_record is None
+        or patient_key is None
+        or locked_record.prontuario != patient_key
+        or _parse_admission_date(locked_record.data_internacao)
+        != item.local_admission_date
+    ):
+        raise BackfillItemFailed(
+            f"Discharge evidence {item.discharge_record_id} no longer matches "
+            "under row locks."
+        )
+
+    variant, refusal = _classify_discharge_variant(
+        record=locked_record,
+        open_adm=locked_open,
+        closed_adm=locked_closed,
+    )
+    if variant != item.variant:
+        raise BackfillItemFailed(
+            f"Discharge evidence {item.discharge_record_id} failed lock-time "
+            f"revalidation ({refusal or variant})."
+        )
+    saida = locked_record.saida_em
+    if saida is not None and timezone.is_naive(saida):
+        saida = timezone.make_aware(saida)
+    if saida is None:
+        raise BackfillItemFailed(
+            f"Discharge evidence {item.discharge_record_id} lacks saida_em."
+        )
+    return locked_open, locked_record, saida
+
+
+def apply_ambiguous_duplicate_plan(
+    *,
+    plan: AmbiguousDuplicatePlan,
+    label: str,
+    backup_ref: str,
+) -> AmbiguousDuplicateApplyResult:
+    """Apply bounded operator-resolved duplicate discharges in one transaction."""
+    if plan.limit is None or plan.limit <= 0:
+        raise BackfillPreconditionError("Apply requires a positive limit.")
+    if not label.strip():
+        raise BackfillPreconditionError("Apply requires a non-empty label.")
+    if not backup_ref.strip():
+        raise BackfillPreconditionError(
+            "Apply requires a non-empty backup_ref."
+        )
+    if not plan.items:
+        return AmbiguousDuplicateApplyResult(
+            batch_uuid=None,
+            items=0,
+            variant_a=0,
+            variant_b=0,
+        )
+
+    batch_uuid = uuid.uuid4()
+    applied_a = 0
+    applied_b = 0
+    with transaction.atomic():
+        for item in plan.items:
+            locked_open, locked_record, saida = _revalidate_ambiguous_item_locked(
+                item=item
+            )
+            decision = DischargeMatchDecision(
+                status=RECONCILIATION_STATUS_RECONCILED,
+                admission=locked_open,
+                match_reason=MATCH_UNIQUE_LOCAL_DATE,
+                candidate_count=1,
+                exit_type=EXIT_HOSPITAL_DISCHARGE,
+                reason_code=REASON_OPERATOR_RESOLVED_AMBIGUOUS,
+            )
+            prior_status = (
+                RECONCILIATION_STATUS_PENDING
+                if item.variant == VARIANT_PENDING_DISCHARGE
+                else None
+            )
+            with backfill_batch_payload(
+                {
+                    "batch_uuid": str(batch_uuid),
+                    "item_order": item.order,
+                    "operation": AMBIGUOUS_DUPLICATE_BACKFILL_OPERATION,
+                    "label": label.strip(),
+                    "backup_ref": backup_ref.strip(),
+                }
+            ):
+                status = apply_discharge_exit(
+                    decision=decision,
+                    exit_datetime=saida,
+                    exit_type=EXIT_HOSPITAL_DISCHARGE,
+                    source_kind=EVIDENCE_SOURCE_DISCHARGE_RECORD,
+                    source_id=locked_record.pk,
+                    evidence_prior_status=prior_status,
+                    reason_code=REASON_OPERATOR_RESOLVED_AMBIGUOUS,
+                )
+            if status != RECONCILIATION_STATUS_RECONCILED:
+                raise BackfillItemFailed(
+                    f"Admission {locked_open.pk} resolved '{status}' at apply."
+                )
+            if item.variant == VARIANT_PENDING_DISCHARGE:
+                locked_record.admission = locked_open
+                locked_record.reconciliation_status = (
+                    RECONCILIATION_STATUS_RECONCILED
+                )
+                locked_record.reconciled_at = timezone.now()
+                locked_record.save(
+                    update_fields=[
+                        "admission",
+                        "reconciliation_status",
+                        "reconciled_at",
+                    ]
+                )
+                applied_a += 1
+            else:
+                applied_b += 1
+
+    return AmbiguousDuplicateApplyResult(
+        batch_uuid=batch_uuid,
+        items=len(plan.items),
+        variant_a=applied_a,
+        variant_b=applied_b,
     )

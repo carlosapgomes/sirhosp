@@ -563,6 +563,7 @@ def apply_discharge_exit(
     source_id: int,
     exit_local_date: Optional[date] = None,
     evidence_prior_status: Optional[str] = None,
+    reason_code: Optional[str] = None,
 ) -> str:
     """Apply a match decision transactionally under a row lock.
 
@@ -584,9 +585,15 @@ def apply_discharge_exit(
     here also records the evidence row's pre-apply status (D6) so
     rollback restores that exact state; callers that omit it keep the
     previous payload shape unchanged.
+
+    When ``reason_code`` is given, a reconciled close uses it on the
+    audit row instead of ``decision.reason_code``.
     """
     final_status = decision.status
-    reason_code = decision.reason_code
+    effective_reason_code = (
+        decision.reason_code if reason_code is None else reason_code
+    )
+    audit_reason_code = effective_reason_code
     prior: Optional[datetime] = None
     new: Optional[datetime] = None
     admission = decision.admission
@@ -595,11 +602,12 @@ def apply_discharge_exit(
         with transaction.atomic():
             locked = Admission.objects.select_for_update().get(pk=admission.pk)
             prior = locked.discharge_date
-            final_status, reason_code = _apply_locked(
+            final_status, locked_reason_code = _apply_locked(
                 locked,
                 exit_datetime=exit_datetime,
                 exit_local_date=exit_local_date,
             )
+            audit_reason_code = locked_reason_code or effective_reason_code
             if final_status == RECONCILIATION_STATUS_RECONCILED:
                 # First close (open admission) or unambiguous correction;
                 # both store the authoritative saida_em value.
@@ -675,7 +683,7 @@ def apply_discharge_exit(
                     admission=admission,
                     status=final_status,
                     exit_type=exit_type,
-                    reason_code=reason_code,
+                    reason_code=audit_reason_code,
                     prior=prior,
                     new=new,
                     source_kind=source_kind,
@@ -688,7 +696,7 @@ def apply_discharge_exit(
             admission=admission,
             status=final_status,
             exit_type=exit_type,
-            reason_code=reason_code,
+            reason_code=audit_reason_code,
             prior=prior,
             new=new,
             source_kind=source_kind,

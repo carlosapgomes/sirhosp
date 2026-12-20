@@ -353,6 +353,53 @@ class TestMirrorExitPlannerCohort:
         assert plan.mirror_exits.truncated is True
         assert len(plan.items) == 2
 
+    def test_same_day_open_twin_blocks_mirror_and_counts_ambiguous(self):
+        from apps.patients.backfill import build_backfill_plan
+
+        patient = _make_patient("MX-OPEN-TWIN")
+        _make_admission(patient, "MX-OPEN-TWIN-O", "2026-05-01T08:00:00")
+        _make_admission(
+            patient,
+            "MX-OPEN-TWIN-C",
+            "2026-05-01T09:00:00",
+            "2026-05-10T10:00:00",
+        )
+        _make_discharge(
+            "MX-OPEN-TWIN",
+            saida=None,
+            alta="2026-05-05T09:00:00",
+            internacao="01/05/2026",
+        )
+
+        plan = build_backfill_plan()
+
+        assert plan.mirror_exits.total == 0
+        assert _plan_mirror_ids(plan) == []
+        assert plan.manual_review["discharges:mirror_ambiguous"] == 1
+
+    def test_open_admission_on_different_date_keeps_mirror_eligible(self):
+        from apps.patients.backfill import build_backfill_plan
+
+        patient = _make_patient("MX-OTHER-OPEN")
+        _make_admission(
+            patient,
+            "MX-OTHER-OPEN-C",
+            "2026-05-01T08:00:00",
+            "2026-05-10T10:00:00",
+        )
+        _make_admission(patient, "MX-OTHER-OPEN-O", "2026-05-15T08:00:00")
+        record = _make_discharge(
+            "MX-OTHER-OPEN",
+            saida=None,
+            alta="2026-05-05T09:00:00",
+            internacao="01/05/2026",
+        )
+
+        plan = build_backfill_plan()
+
+        assert plan.mirror_exits.total == 1
+        assert _plan_mirror_ids(plan) == [record.pk]
+
 
 # ---------------------------------------------------------------------------
 # Command dry-run (R7) and mirror apply/rollback guard semantics

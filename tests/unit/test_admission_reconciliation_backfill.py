@@ -1095,3 +1095,115 @@ class TestAlreadyReconciledDeathIsNotReversible:
             RECONCILIATION_STATUS_ALREADY_RECONCILED
         )
         assert record.reconciled_at is not None
+
+
+@pytest.mark.django_db
+class TestAmbiguousDuplicateDischargePlannerAndApply:
+    """Unit coverage for ambiguous-duplicate planning, caps, and rollbacks."""
+
+    def test_planner_exclusions_and_limit_bounds(self):
+        from apps.patients.backfill import build_ambiguous_duplicate_plan
+
+        # 1. Ambiguous twin shape: 2 open + 1 closed on same day
+        p_shape = _make_patient("AMD-SHP")
+        _make_admission(p_shape, "AMD-SHP-O1", "2026-05-01T08:00:00")
+        _make_admission(p_shape, "AMD-SHP-O2", "2026-05-01T09:00:00")
+        _make_admission(
+            p_shape, "AMD-SHP-C", "2026-05-01T10:00:00", "2026-05-05T10:00:00"
+        )
+
+        # 2. Missing DischargeRecord
+        p_miss = _make_patient("AMD-MIS")
+        _make_admission(p_miss, "AMD-MIS-O", "2026-05-02T08:00:00")
+        _make_admission(
+            p_miss, "AMD-MIS-C", "2026-05-02T09:00:00", "2026-05-06T10:00:00"
+        )
+
+        # 3. Invalid exit datetime (saida_em < open admission_date)
+        p_inv = _make_patient("AMD-INV")
+        _make_admission(p_inv, "AMD-INV-O", "2026-05-03T12:00:00")
+        _make_admission(
+            p_inv, "AMD-INV-C", "2026-05-03T08:00:00", "2026-05-06T10:00:00"
+        )
+        _make_discharge(
+            "AMD-INV", saida="2026-05-03T09:00:00", internacao="03/05/2026"
+        )
+
+        # 4. Reconciled non-mirror DischargeRecord on closed twin -> excluded
+        p_non = _make_patient("AMD-NON")
+        _make_admission(p_non, "AMD-NON-O", "2026-05-04T08:00:00")
+        closed_non = _make_admission(
+            p_non, "AMD-NON-C", "2026-05-04T09:00:00", "2026-05-07T10:00:00"
+        )
+        rec_non = _make_discharge(
+            "AMD-NON", saida="2026-05-07T11:00:00", internacao="04/05/2026"
+        )
+        rec_non.admission = closed_non
+        rec_non.reconciliation_status = RECONCILIATION_STATUS_RECONCILED
+        rec_non.save(update_fields=["admission", "reconciliation_status"])
+
+        # 5. Two eligible Variant A items
+        for idx in (1, 2):
+            p_ok = _make_patient(f"AMD-OK-{idx}")
+            _make_admission(
+                p_ok, f"AMD-OK-{idx}-O", f"2026-05-1{idx}T08:00:00"
+            )
+            _make_admission(
+                p_ok,
+                f"AMD-OK-{idx}-C",
+                f"2026-05-1{idx}T09:00:00",
+                f"2026-05-2{idx}T10:00:00",
+            )
+            _make_discharge(
+                f"AMD-OK-{idx}",
+                saida=f"2026-05-2{idx}T12:00:00",
+                internacao=f"1{idx}/05/2026",
+            )
+
+        plan = build_ambiguous_duplicate_plan(limit=1)
+
+        assert plan.eligible == 2
+        assert plan.variant_a == 2
+        assert plan.variant_b == 0
+        assert len(plan.items) == 1
+        assert plan.exclusions["ambiguous_twin_shape"] == 2
+        assert plan.exclusions["missing_discharge_record"] == 1
+        assert plan.exclusions["invalid_exit_datetime"] == 1
+        assert plan.exclusions["incompatible_discharge_status"] == 1
+
+    def test_apply_preserves_general_backfill_cap_and_supports_op_rollback(self):
+        from apps.patients.backfill import (
+            apply_ambiguous_duplicate_plan,
+            build_ambiguous_duplicate_plan,
+            count_prior_backfill_batches,
+            current_apply_cap,
+            rollback_single_operation,
+        )
+
+        patient = _make_patient("AMD-CAP")
+        open_adm = _make_admission(patient, "AMD-CAP-O", "2026-05-10T08:00:00")
+        _make_admission(
+            patient, "AMD-CAP-C", "2026-05-10T09:00:00", "2026-05-15T10:00:00"
+        )
+        record = _make_discharge(
+            "AMD-CAP", saida="2026-05-15T12:00:00", internacao="10/05/2026"
+        )
+
+        plan = build_ambiguous_duplicate_plan(limit=5)
+        result = apply_ambiguous_duplicate_plan(
+            plan=plan, label="unit-cap", backup_ref="bkp-unit"
+        )
+
+        assert result.items == 1
+        assert count_prior_backfill_batches() == 0
+        assert current_apply_cap() == 50
+
+        event = ReconciliationEvent.objects.get(
+            details_json__backfill__batch_uuid=str(result.batch_uuid)
+        )
+        rollback_single_operation(operation_uuid=event.operation_uuid)
+        open_adm.refresh_from_db()
+        record.refresh_from_db()
+        assert open_adm.discharge_date is None
+        assert record.reconciliation_status == RECONCILIATION_STATUS_PENDING
+        assert record.admission_id is None

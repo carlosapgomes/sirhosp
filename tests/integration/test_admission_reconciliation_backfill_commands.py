@@ -386,3 +386,293 @@ class TestDateOnlyDeathCommandCanary:
 
         admission.refresh_from_db()
         assert admission.discharge_date is None
+
+
+# ---------------------------------------------------------------------------
+# Operator command resolve_ambiguous_duplicate_discharges (R2-R4)
+# ---------------------------------------------------------------------------
+
+
+def _make_variant_a(key: str, *, local_day: int = 10):
+    """Open admission O + same-day closed twin C + pending DischargeRecord."""
+    patient = _make_patient(key)
+    open_adm = _make_admission(
+        patient, f"{key}-OPEN", f"2026-05-{local_day:02d}T08:00:00"
+    )
+    closed_adm = _make_admission(
+        patient,
+        f"{key}-CLOSED",
+        f"2026-05-{local_day:02d}T09:00:00",
+        "2026-05-20T10:00:00",
+    )
+    record = DischargeRecord.objects.create(
+        prontuario=key,
+        data_internacao=f"{local_day:02d}/05/2026",
+        saida_em=_dt("2026-05-20T12:00:00"),
+        alta_em=_dt("2026-05-20T10:00:00"),
+        nome=f"PACIENTE SIGILOSO {key}",
+    )
+    return patient, open_adm, closed_adm, record
+
+
+def _make_variant_b(key: str, *, local_day: int = 11):
+    """Open O + same-day closed C + DischargeRecord linked to C via mirror_exit."""
+    patient = _make_patient(key)
+    open_adm = _make_admission(
+        patient, f"{key}-OPEN", f"2026-05-{local_day:02d}T08:00:00"
+    )
+    closed_adm = _make_admission(
+        patient,
+        f"{key}-CLOSED",
+        f"2026-05-{local_day:02d}T09:00:00",
+        "2026-05-21T10:00:00",
+    )
+    record = DischargeRecord.objects.create(
+        prontuario=key,
+        data_internacao=f"{local_day:02d}/05/2026",
+        saida_em=_dt("2026-05-21T12:30:00"),
+        alta_em=_dt("2026-05-21T09:00:00"),
+        nome=f"PACIENTE SIGILOSO {key}",
+        admission=closed_adm,
+        reconciliation_status="reconciled",
+        reconciled_at=_dt("2026-05-21T15:00:00"),
+    )
+    ReconciliationEvent.objects.create(
+        source_kind="discharge_record",
+        source_id=record.pk,
+        admission=closed_adm,
+        status="reconciled",
+        exit_type="hospital_discharge",
+        reason_code="mirror_exit",
+        prior_discharge_date=closed_adm.discharge_date,
+        new_discharge_date=closed_adm.discharge_date,
+        details_json={"admission_id": closed_adm.pk},
+    )
+    return patient, open_adm, closed_adm, record
+
+
+@pytest.mark.django_db
+class TestResolveAmbiguousDuplicateDischargesCommand:
+    """R2-R4: dry-run default, apply preconditions, Variants A/B, and rollback."""
+
+    def test_dry_run_default_writes_nothing_and_outputs_zero_phi(self):
+        _, open_a, _, rec_a = _make_variant_a("RADD-DRY-A")
+        _, open_b, closed_b, rec_b = _make_variant_b("RADD-DRY-B")
+        # Excluded candidate: missing saida_em
+        excl_patient = _make_patient("RADD-DRY-EX")
+        _make_admission(excl_patient, "RADD-DRY-EX-O", "2026-05-12T08:00:00")
+        _make_admission(
+            excl_patient,
+            "RADD-DRY-EX-C",
+            "2026-05-12T09:00:00",
+            "2026-05-18T10:00:00",
+        )
+        DischargeRecord.objects.create(
+            prontuario="RADD-DRY-EX",
+            data_internacao="12/05/2026",
+            saida_em=None,
+            nome="PACIENTE SIGILOSO RADD-DRY-EX",
+        )
+        before = _counts()
+
+        out = StringIO()
+        err = StringIO()
+        call_command(
+            "resolve_ambiguous_duplicate_discharges",
+            stdout=out,
+            stderr=err,
+        )
+
+        assert _counts() == before
+        open_a.refresh_from_db()
+        open_b.refresh_from_db()
+        rec_a.refresh_from_db()
+        rec_b.refresh_from_db()
+        assert open_a.discharge_date is None
+        assert open_b.discharge_date is None
+        assert rec_a.reconciliation_status == "pending"
+        assert rec_b.admission_id == closed_b.pk
+
+        output = out.getvalue() + err.getvalue()
+        assert "dry-run" in output.lower()
+        assert "eligible=2" in output
+        assert "excluded=1" in output
+        assert "Nothing was mutated" in output
+        for forbidden in (
+            "PACIENTE SIGILOSO",
+            "RADD-DRY-A",
+            "RADD-DRY-B",
+            "RADD-DRY-EX",
+            "PRONT-REF",
+        ):
+            assert forbidden not in output
+
+    def test_apply_rejects_missing_or_invalid_required_flags(self):
+        _make_variant_a("RADD-FLAG-1")
+        before = _counts()
+
+        with pytest.raises(CommandError) as exc:
+            call_command(
+                "resolve_ambiguous_duplicate_discharges",
+                "--apply",
+                stdout=StringIO(),
+            )
+        assert "--limit" in str(exc.value)
+
+        with pytest.raises(CommandError) as exc:
+            call_command(
+                "resolve_ambiguous_duplicate_discharges",
+                "--apply",
+                "--limit",
+                "10",
+                stdout=StringIO(),
+            )
+        assert "--label" in str(exc.value)
+
+        with pytest.raises(CommandError) as exc:
+            call_command(
+                "resolve_ambiguous_duplicate_discharges",
+                "--apply",
+                "--limit",
+                "10",
+                "--label",
+                "canary-1",
+                stdout=StringIO(),
+            )
+        assert "--backup-ref" in str(exc.value)
+
+        with pytest.raises(CommandError):
+            call_command(
+                "resolve_ambiguous_duplicate_discharges",
+                "--apply",
+                "--limit",
+                "0",
+                "--label",
+                "canary-1",
+                "--backup-ref",
+                "bkp-1",
+                stdout=StringIO(),
+            )
+
+        assert _counts() == before
+
+    def test_apply_variant_a_and_b_and_batch_rollback(self):
+        _, open_a, closed_a, rec_a = _make_variant_a("RADD-AB-1", local_day=10)
+        _, open_b, closed_b, rec_b = _make_variant_b("RADD-AB-2", local_day=11)
+        closed_b_end = closed_b.discharge_date
+        rec_b_reconciled_at = rec_b.reconciled_at
+
+        out = StringIO()
+        call_command(
+            "resolve_ambiguous_duplicate_discharges",
+            "--apply",
+            "--limit",
+            "10",
+            "--label",
+            "op-canary",
+            "--backup-ref",
+            "bkp-20261220",
+            stdout=out,
+        )
+        output = out.getvalue()
+        match = re.search(r"batch_uuid=([0-9a-f-]{36})", output)
+        assert match is not None
+        batch_uuid = match.group(1)
+        assert "PACIENTE SIGILOSO" not in output
+        assert "RADD-AB" not in output
+
+        # Variant A: open_a closed with saida_em, rec_a reconciled on open_a
+        open_a.refresh_from_db()
+        closed_a.refresh_from_db()
+        rec_a.refresh_from_db()
+        assert open_a.discharge_date == _dt("2026-05-20T12:00:00")
+        assert closed_a.discharge_date == _dt("2026-05-20T10:00:00")
+        assert rec_a.reconciliation_status == "reconciled"
+        assert rec_a.admission_id == open_a.pk
+
+        # Variant B: open_b closed with saida_em, closed_b & rec_b linkage intact
+        open_b.refresh_from_db()
+        closed_b.refresh_from_db()
+        rec_b.refresh_from_db()
+        assert open_b.discharge_date == _dt("2026-05-21T12:30:00")
+        assert closed_b.discharge_date == closed_b_end
+        assert rec_b.reconciliation_status == "reconciled"
+        assert rec_b.admission_id == closed_b.pk
+        assert rec_b.reconciled_at == rec_b_reconciled_at
+
+        # Both audit events carry reason_code and shared batch_uuid
+        batch_events = ReconciliationEvent.objects.filter(
+            details_json__backfill__batch_uuid=batch_uuid
+        )
+        assert batch_events.count() == 2
+        assert all(
+            ev.reason_code == "operator_resolved_ambiguous"
+            for ev in batch_events
+        )
+        assert {ev.admission_id for ev in batch_events} == {
+            open_a.pk,
+            open_b.pk,
+        }
+
+        # R4: rollback via rollback_admission_reconciliation reverses both
+        # admissions and leaves Variant B's mirror_exit DischargeRecord untouched
+        call_command(
+            "rollback_admission_reconciliation",
+            "--batch",
+            batch_uuid,
+            stdout=StringIO(),
+        )
+        open_a.refresh_from_db()
+        open_b.refresh_from_db()
+        rec_a.refresh_from_db()
+        rec_b.refresh_from_db()
+        assert open_a.discharge_date is None
+        assert open_b.discharge_date is None
+        assert rec_a.reconciliation_status == "pending"
+        assert rec_a.admission_id is None
+        assert rec_b.reconciliation_status == "reconciled"
+        assert rec_b.admission_id == closed_b.pk
+        assert rec_b.reconciled_at == rec_b_reconciled_at
+
+    def test_lock_time_precondition_abort_rolls_back_whole_batch(self, monkeypatch):
+        from apps.patients import backfill as backfill_mod
+
+        _, open_a, _, rec_a = _make_variant_a("RADD-LCK-1", local_day=10)
+        _, open_b, _, rec_b = _make_variant_a("RADD-LCK-2", local_day=11)
+
+        original_apply = backfill_mod.apply_discharge_exit
+        call_count = 0
+
+        def _mutating_second_item(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                # Mutate second item's open admission before lock-time check
+                Admission.objects.filter(pk=open_b.pk).update(
+                    discharge_date=_dt("2026-05-22T09:00:00")
+                )
+            return original_apply(*args, **kwargs)
+
+        monkeypatch.setattr(backfill_mod, "apply_discharge_exit", _mutating_second_item)
+
+        events_before = ReconciliationEvent.objects.count()
+        with pytest.raises(CommandError):
+            call_command(
+                "resolve_ambiguous_duplicate_discharges",
+                "--apply",
+                "--limit",
+                "10",
+                "--label",
+                "lock-abort",
+                "--backup-ref",
+                "bkp-lock",
+                stdout=StringIO(),
+            )
+
+        # First item must also have been rolled back atomically
+        open_a.refresh_from_db()
+        rec_a.refresh_from_db()
+        assert open_a.discharge_date is None
+        assert rec_a.reconciliation_status == "pending"
+        assert rec_a.admission_id is None
+        assert ReconciliationEvent.objects.count() == events_before
