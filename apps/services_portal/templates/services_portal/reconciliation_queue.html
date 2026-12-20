@@ -75,7 +75,7 @@
 <form method="get" class="card border-0 shadow-sm mb-3">
   <div class="card-body">
     <div class="row g-2 align-items-end">
-      <div class="col-12 col-md-4">
+      <div class="col-12 col-md-3">
         <label for="status" class="form-label small fw-semibold text-muted">Status</label>
         <select class="form-select" id="status" name="status">
           {% for value, label in status_options %}
@@ -83,7 +83,7 @@
           {% endfor %}
         </select>
       </div>
-      <div class="col-12 col-md-4">
+      <div class="col-12 col-md-3">
         <label for="tipo" class="form-label small fw-semibold text-muted">Origem</label>
         <select class="form-select" id="tipo" name="tipo">
           {% for value, label in tipo_options %}
@@ -92,6 +92,14 @@
         </select>
       </div>
       <div class="col-12 col-md-3">
+        <label for="suspicion_kind" class="form-label small fw-semibold text-muted">Suspeita</label>
+        <select class="form-select" id="suspicion_kind" name="suspicion_kind">
+          {% for value, label in suspicion_options %}
+          <option value="{{ value }}" {% if suspicion_kind_filter == value %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-12 col-md-2">
         <label for="idade" class="form-label small fw-semibold text-muted">Idade</label>
         <select class="form-select" id="idade" name="idade">
           {% for value, label in idade_options %}
@@ -113,6 +121,7 @@
       <thead class="table-light">
         <tr>
           <th>Origem</th>
+          <th>Suspeita</th>
           <th>Status</th>
           <th>Prontuário</th>
           <th>Nome</th>
@@ -124,6 +133,7 @@
         {% for row in page_obj.object_list %}
         <tr>
           <td>{{ row.tipo_label }}</td>
+          <td>{{ row.suspicion_kind_label }}</td>
           <td><span class="badge bg-secondary">{{ row.status_label }}</span></td>
           <td>{{ row.patient_record }}</td>
           <td>{{ row.patient_name }}</td>
@@ -134,7 +144,7 @@
         </tr>
         {% empty %}
         <tr>
-          <td colspan="6" class="text-center text-muted py-4">
+          <td colspan="7" class="text-center text-muted py-4">
             Nenhum item na fila com os filtros atuais.
           </td>
         </tr>

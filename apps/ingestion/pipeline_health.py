@@ -114,6 +114,24 @@ _BACKLOG_GROUP_CONFLICT = "conflict"
 _BACKLOG_GROUP_STALE_CASES = "stale_cases"
 _AGE_THRESHOLD_GROUPS = (_BACKLOG_GROUP_PENDING, _BACKLOG_GROUP_AMBIGUOUS)
 
+STALE_SUSPICION_KIND_LABELS: dict[str, str] = {
+    StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE: "Ausência no censo",
+    StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION: (
+        "Sobreposta por internação mais recente"
+    ),
+}
+STALE_ENQUEUE_OUTCOME_LABELS: dict[str, str] = {
+    StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT: (
+        "Aberta na fonte (AGHU)"
+    ),
+    StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE: (
+        "Ausente na fonte (possível estorno)"
+    ),
+    StaleAdmissionCase.EnqueueOutcome.INCONCLUSIVE: (
+        "Confirmação inconclusiva"
+    ),
+}
+
 # Stable violation codes shared with the management command output.
 V_EMPTY_SUCCESS = "empty_success"
 V_MISSING_FULL_SYNC = "missing_full_sync"
@@ -209,6 +227,14 @@ class ExtractionCoverageStats:
 
 
 @dataclass(frozen=True)
+class StaleCaseBreakdownStats:
+    """Aggregate open StaleAdmissionCase counts by suspicion_kind and outcome."""
+
+    by_suspicion_kind: tuple[tuple[str, int], ...] = ()
+    by_enqueue_outcome: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
 class ReconciliationHealthStats:
     """Aggregate reconciliation section (RPSA-S10), identity-free."""
 
@@ -216,6 +242,7 @@ class ReconciliationHealthStats:
     duplicate_pairs: int
     open_outside_census: int
     coverage: ExtractionCoverageStats
+    stale_cases: StaleCaseBreakdownStats = StaleCaseBreakdownStats()
 
 
 @dataclass(frozen=True)
@@ -508,11 +535,62 @@ def _evaluate_exit_reconciliation(
     duplicate_pairs = _evaluate_duplicate_pairs(config, violations)
     coverage = _evaluate_extraction_coverage(config, violations)
     open_outside_census = _evaluate_open_outside_census()
+    stale_cases = _evaluate_stale_case_breakdown()
     return ReconciliationHealthStats(
         backlog=backlog,
         duplicate_pairs=duplicate_pairs,
         open_outside_census=open_outside_census,
         coverage=coverage,
+        stale_cases=stale_cases,
+    )
+
+
+def _evaluate_stale_case_breakdown() -> StaleCaseBreakdownStats:
+    """Count open stale-admission cases by suspicion_kind and outcome."""
+    open_qs = StaleAdmissionCase.objects.filter(resolved_at__isnull=True)
+    suspicion_counts: Counter[str] = Counter(
+        open_qs.values_list("suspicion_kind", flat=True)
+    )
+    outcome_counts: Counter[str] = Counter(
+        open_qs.values_list("last_enqueue_outcome", flat=True)
+    )
+    by_suspicion_kind = tuple(
+        (kind, int(suspicion_counts.get(kind, 0)))
+        for kind in (
+            StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE,
+            StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION,
+        )
+    )
+    by_enqueue_outcome = (
+        (
+            StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT,
+            int(
+                outcome_counts.get(
+                    StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT, 0
+                )
+            ),
+        ),
+        (
+            StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE,
+            int(
+                outcome_counts.get(
+                    StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE, 0
+                )
+            ),
+        ),
+        (
+            StaleAdmissionCase.EnqueueOutcome.INCONCLUSIVE,
+            int(
+                outcome_counts.get(
+                    StaleAdmissionCase.EnqueueOutcome.INCONCLUSIVE, 0
+                )
+            ),
+        ),
+        (_NONE_REASON_LABEL, int(outcome_counts.get("", 0))),
+    )
+    return StaleCaseBreakdownStats(
+        by_suspicion_kind=by_suspicion_kind,
+        by_enqueue_outcome=by_enqueue_outcome,
     )
 
 

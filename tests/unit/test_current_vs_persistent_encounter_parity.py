@@ -1028,11 +1028,23 @@ class TestEncounterFallbackParityMatrix:
 
     def _observable(self, run: IngestionRun, pr: str) -> dict[str, Any]:
         run.refresh_from_db()
+        expected_adm_ids = sorted(
+            Admission.objects.filter(
+                patient__patient_source_key=pr
+            ).values_list("pk", flat=True)
+        )
         stages: dict[str, dict[str, Any]] = {}
         for stage in IngestionRunStageMetric.objects.filter(run=run):
+            details = dict(stage.details_json)
+            if (
+                stage.stage_name == "admissions_capture"
+                and "matched_admission_ids" in details
+            ):
+                assert details["matched_admission_ids"] == expected_adm_ids
+                details["matched_admission_ids"] = len(expected_adm_ids)
             stages[stage.stage_name] = {
                 "status": stage.status,
-                "details_json": stage.details_json,
+                "details_json": details,
             }
         attempts = list(IngestionRunAttempt.objects.filter(run=run))
         latest = (

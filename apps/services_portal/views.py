@@ -104,7 +104,11 @@ from apps.ingestion.patient_flow_findings import (
     PatientFindingInput,
     build_patient_flow_findings,
 )
-from apps.ingestion.pipeline_health import ENCOUNTER_FALLBACK_STAGE
+from apps.ingestion.pipeline_health import (
+    ENCOUNTER_FALLBACK_STAGE,
+    STALE_ENQUEUE_OUTCOME_LABELS,
+    STALE_SUSPICION_KIND_LABELS,
+)
 from apps.patients.models import (
     EXIT_HOSPITAL_DISCHARGE,
     RECONCILIATION_STATUS_ALREADY_RECONCILED,
@@ -2861,6 +2865,18 @@ _QUEUE_TIPO_LABELS = {
 _QUEUE_STATUS_OPTIONS = [
     ("", "Todos (fila ativa)"),
     ("open", "Casos abertos"),
+    (
+        StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT,
+        "Casos abertos — aberta na fonte (AGHU)",
+    ),
+    (
+        StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE,
+        "Casos abertos — ausente na fonte (possível estorno)",
+    ),
+    (
+        StaleAdmissionCase.EnqueueOutcome.INCONCLUSIVE,
+        "Casos abertos — confirmação inconclusiva",
+    ),
     (RECONCILIATION_STATUS_PENDING, "Evidência pendente"),
     (RECONCILIATION_STATUS_AMBIGUOUS, "Evidência ambígua"),
     (RECONCILIATION_STATUS_CONFLICT, "Evidência em conflito"),
@@ -2873,6 +2889,30 @@ _QUEUE_STATUS_OPTIONS = [
         "Resolvidos — saída confirmada",
     ),
 ]
+_QUEUE_SUSPICION_OPTIONS = [
+    ("", "Todas as suspeitas"),
+    (
+        StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE,
+        STALE_SUSPICION_KIND_LABELS[
+            StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+        ],
+    ),
+    (
+        StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION,
+        STALE_SUSPICION_KIND_LABELS[
+            StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+        ],
+    ),
+]
+_QUEUE_CASE_OUTCOME_STATUSES = (
+    StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT,
+    StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE,
+    StaleAdmissionCase.EnqueueOutcome.INCONCLUSIVE,
+)
+_QUEUE_SUSPICION_KINDS = (
+    StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE,
+    StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION,
+)
 _QUEUE_TIPO_OPTIONS = [
     ("", "Todas as origens"),
     ("case", "Caso de ausência (censo)"),
@@ -2898,7 +2938,27 @@ _QUEUE_EVIDENCE_KINDS: dict[str, dict[str, Any]] = {
     },
 }
 _MIN_SORT_TIME = datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
-_CSV_HEADERS = ["Tipo", "Status", "Prontuario", "Nome", "Referencia", "Detalhe"]
+_CSV_HEADERS = [
+    "Tipo",
+    "Status",
+    "Prontuario",
+    "Nome",
+    "Referencia",
+    "Detalhe",
+    "Suspeita",
+    "Confirmacao",
+]
+
+
+def _case_status_label(case: StaleAdmissionCase) -> str:
+    """Return Portuguese sentence-case queue status label for a case."""
+    if case.resolution_reason:
+        return _QUEUE_STATUS_LABELS.get(case.resolution_reason, "Aberto")
+    if case.last_enqueue_outcome:
+        return STALE_ENQUEUE_OUTCOME_LABELS.get(
+            case.last_enqueue_outcome, "Aberto"
+        )
+    return "Aberto"
 
 
 class _CsvEcho:
@@ -3041,16 +3101,17 @@ def _quality_comparison_payload(request: HttpRequest) -> dict[str, Any]:
     }
 
 
-def _queue_filter_values(request: HttpRequest) -> tuple[str, str, str]:
+def _queue_filter_values(request: HttpRequest) -> tuple[str, str, str, str]:
     return (
         request.GET.get("status", "").strip(),
         request.GET.get("tipo", "").strip(),
         request.GET.get("idade", "").strip(),
+        request.GET.get("suspicion_kind", "").strip(),
     )
 
 
 def _reconciliation_queue_rows(
-    status: str, tipo: str, idade: str
+    status: str, tipo: str, idade: str, suspicion_kind: str = ""
 ) -> list[dict[str, object]]:
     """One coherent review surface: open cases UNION review evidence.
 
@@ -3060,15 +3121,19 @@ def _reconciliation_queue_rows(
       reconciliation status is ``pending``/``ambiguous``/``conflict``.
       ``patient_not_found`` and ``admission_not_found`` rows are NOT queue
       items (extraction already enqueues bounded sync for them).
-    Filters narrow by status, source type and age (anchor within the last
-    N days). Output is oldest-anchor first (deterministic).
+    Filters narrow by status, source type, suspicion kind, and age (anchor
+    within the last N days). Output is oldest-anchor first (deterministic).
     """
     show_cases = tipo in ("", "case")
     show_discharges = tipo in ("", "discharge")
     show_deaths = tipo in ("", "death")
     evidence_statuses: tuple[str, ...] = _QUEUE_EVIDENCE_STATUSES
     resolved_case_status = ""
+    open_case_outcome = ""
     if status == "open":
+        evidence_statuses = ()
+    elif status in _QUEUE_CASE_OUTCOME_STATUSES:
+        open_case_outcome = status
         evidence_statuses = ()
     elif status in (
         StaleAdmissionCase.ResolutionReason.REAPPEARED,
@@ -3080,6 +3145,9 @@ def _reconciliation_queue_rows(
         show_cases = False
         evidence_statuses = (status,)
 
+    if suspicion_kind in _QUEUE_SUSPICION_KINDS:
+        evidence_statuses = ()
+
     rows: list[dict[str, Any]] = []
     if show_cases:
         case_qs = StaleAdmissionCase.objects.select_related("admission__patient")
@@ -3090,14 +3158,27 @@ def _reconciliation_queue_rows(
             )
         else:
             case_qs = case_qs.filter(resolved_at__isnull=True)
+            if open_case_outcome:
+                case_qs = case_qs.filter(
+                    last_enqueue_outcome=open_case_outcome
+                )
+        if suspicion_kind in _QUEUE_SUSPICION_KINDS:
+            case_qs = case_qs.filter(suspicion_kind=suspicion_kind)
         for case in case_qs:
-            status_code = case.resolution_reason or "open"
             rows.append(
                 {
                     "kind": "case",
                     "pk": case.pk,
-                    "status_label": _QUEUE_STATUS_LABELS.get(status_code, "Aberto"),
+                    "status_label": _case_status_label(case),
                     "tipo_label": _QUEUE_TIPO_LABELS["case"],
+                    "suspicion_kind": case.suspicion_kind,
+                    "suspicion_kind_label": STALE_SUSPICION_KIND_LABELS.get(
+                        case.suspicion_kind, "-"
+                    ),
+                    "enqueue_outcome": case.last_enqueue_outcome,
+                    "enqueue_outcome_label": STALE_ENQUEUE_OUTCOME_LABELS.get(
+                        case.last_enqueue_outcome, "-"
+                    ),
                     "anchor_at": case.first_absence_at,
                     "patient_name": case.admission.patient.name,
                     "patient_record": case.admission.patient.patient_source_key,
@@ -3120,6 +3201,10 @@ def _reconciliation_queue_rows(
                             record.reconciliation_status, "Pendente"
                         ),
                         "tipo_label": _QUEUE_TIPO_LABELS["discharge"],
+                        "suspicion_kind": "",
+                        "suspicion_kind_label": "-",
+                        "enqueue_outcome": "",
+                        "enqueue_outcome_label": "-",
                         "anchor_at": record.saida_em or record.alta_em,
                         "patient_name": record.nome,
                         "patient_record": record.prontuario,
@@ -3144,6 +3229,10 @@ def _reconciliation_queue_rows(
                             death_record.reconciliation_status, "Pendente"
                         ),
                         "tipo_label": _QUEUE_TIPO_LABELS["death"],
+                        "suspicion_kind": "",
+                        "suspicion_kind_label": "-",
+                        "enqueue_outcome": "",
+                        "enqueue_outcome_label": "-",
                         "anchor_at": anchor,
                         "patient_name": death_record.nome,
                         "patient_record": death_record.prontuario,
@@ -3193,6 +3282,8 @@ def _reconciliation_csv_lines(
                 row["patient_name"],
                 anchor_label,
                 row["detail_url"],
+                row.get("suspicion_kind_label", "-"),
+                row.get("enqueue_outcome_label", "-"),
             ]
         )
 
@@ -3261,8 +3352,8 @@ def _event_view(event: ReconciliationEvent) -> dict[str, str]:
 def reconciliation_queue(request: HttpRequest) -> HttpResponse:
     """Protected review queue: open cases plus review-set evidence."""
     _require_reconciliation_review(request)
-    status, tipo, idade = _queue_filter_values(request)
-    rows = _reconciliation_queue_rows(status, tipo, idade)
+    status, tipo, idade, suspicion_kind = _queue_filter_values(request)
+    rows = _reconciliation_queue_rows(status, tipo, idade, suspicion_kind)
     paginator = Paginator(rows, _QUEUE_PAGE_SIZE)
     try:
         page_number = int(request.GET.get("page", 1))
@@ -3282,9 +3373,11 @@ def reconciliation_queue(request: HttpRequest) -> HttpResponse:
         "status_filter": status,
         "tipo_filter": tipo,
         "idade_filter": idade,
+        "suspicion_kind_filter": suspicion_kind,
         "status_options": _QUEUE_STATUS_OPTIONS,
         "tipo_options": _QUEUE_TIPO_OPTIONS,
         "idade_options": _QUEUE_IDADE_OPTIONS,
+        "suspicion_options": _QUEUE_SUSPICION_OPTIONS,
         "querystring": params.urlencode(),
         # SCPED-S3: aggregate-only quality comparison (same permission).
         "quality_comparison": _quality_comparison_payload(request),
@@ -3303,7 +3396,6 @@ def reconciliation_case_detail(request: HttpRequest, pk: int) -> HttpResponse:
         StaleAdmissionCase.objects.select_related("admission__patient"), pk=pk
     )
     admission = case.admission
-    status_code = case.resolution_reason or "open"
     if admission_has_date_only_closure(admission):
         recorded_exit = _format_review_date(admission.discharge_date)
     else:
@@ -3311,10 +3403,16 @@ def reconciliation_case_detail(request: HttpRequest, pk: int) -> HttpResponse:
     context = {
         "page_title": "Reconciliação — caso de ausência",
         "kind_label": _QUEUE_TIPO_LABELS["case"],
-        "status_label": _QUEUE_STATUS_LABELS.get(status_code, "Aberto"),
+        "status_label": _case_status_label(case),
         "patient_name": admission.patient.name,
         "patient_record": admission.patient.patient_source_key,
         "fields": [
+            (
+                "Tipo de suspeita",
+                STALE_SUSPICION_KIND_LABELS.get(
+                    case.suspicion_kind, case.get_suspicion_kind_display()
+                ),
+            ),
             ("Chave da internação", admission.source_admission_key),
             ("Sistema de origem", admission.source_system),
             ("Internação", _format_review_dt(admission.admission_date)),
@@ -3336,7 +3434,9 @@ def reconciliation_case_detail(request: HttpRequest, pk: int) -> HttpResponse:
             ),
             (
                 "Resultado da confirmação",
-                case.get_last_enqueue_outcome_display() or "-",
+                STALE_ENQUEUE_OUTCOME_LABELS.get(
+                    case.last_enqueue_outcome, "-"
+                ),
             ),
         ],
         "merged_state": _merged_state(admission),
@@ -3417,24 +3517,27 @@ def reconciliation_export_csv(request: HttpRequest) -> HttpResponseBase:
     patient name, record number or CSV body.
     """
     _require_reconciliation_review(request)
-    status, tipo, idade = _queue_filter_values(request)
+    status, tipo, idade, suspicion_kind = _queue_filter_values(request)
     try:
-        rows = _reconciliation_queue_rows(status, tipo, idade)
+        rows = _reconciliation_queue_rows(status, tipo, idade, suspicion_kind)
     except Exception:
         logger.error(
             "reconciliation export failed: rows unknown, status=%s tipo=%s "
-            "idade=%s",
+            "idade=%s suspicion_kind=%s",
             status or "*",
             tipo or "*",
             idade or "*",
+            suspicion_kind or "*",
         )
         raise
     logger.info(
-        "reconciliation export ok: rows=%d status=%s tipo=%s idade=%s",
+        "reconciliation export ok: rows=%d status=%s tipo=%s idade=%s "
+        "suspicion_kind=%s",
         len(rows),
         status or "*",
         tipo or "*",
         idade or "*",
+        suspicion_kind or "*",
     )
     stamp = timezone.localtime().strftime("%Y%m%d-%H%M%S")
     response = StreamingHttpResponse(

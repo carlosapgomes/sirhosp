@@ -266,6 +266,19 @@ def render_reconciliation_block(stdout, result) -> None:
             f"reconciliation_backlog: group={group.name} count={group.count} "
             f"oldest_age_hours={_int_text(group.oldest_age_hours)}"
         )
+    stale_cases = result.reconciliation.stale_cases
+    if stale_cases.by_suspicion_kind:
+        suspicion_summary = ",".join(
+            f"{kind}={count}"
+            for kind, count in stale_cases.by_suspicion_kind
+        )
+        stdout.write(f"reconciliation_stale_suspicion: {suspicion_summary}")
+    if stale_cases.by_enqueue_outcome:
+        outcome_summary = ",".join(
+            f"{outcome}={count}"
+            for outcome, count in stale_cases.by_enqueue_outcome
+        )
+        stdout.write(f"reconciliation_stale_outcome: {outcome_summary}")
     stdout.write(
         f"reconciliation_duplicates: pairs={result.reconciliation.duplicate_pairs}"
     )

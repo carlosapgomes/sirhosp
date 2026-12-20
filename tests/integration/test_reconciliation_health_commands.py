@@ -348,3 +348,35 @@ class TestIdentitySafeOutput:
         assert "group=pending count=1" in out
         assert "group=stale_cases count=1" in out
         assert "reconciliation_duplicates: pairs=1" in out
+
+    def test_stale_suspicion_and_outcome_breakdown_carry_no_identity(self):
+        patient = _make_patient(f"{SENTINEL_PRONT}-BRK")
+        adm = _make_admission(patient, f"{SENTINEL_ADM}-BRK")
+        now = timezone.now()
+        StaleAdmissionCase.objects.create(
+            admission=adm,
+            suspicion_kind=(
+                StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+            ),
+            first_absence_run=_make_census_run(now - timedelta(hours=2)),
+            first_absence_at=now - timedelta(hours=2),
+            last_absence_run=_make_census_run(now - timedelta(hours=1)),
+            last_absence_at=now - timedelta(hours=1),
+            last_enqueue_outcome=(
+                StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+            ),
+        )
+        _make_occupied_census(f"{SENTINEL_PRONT}-BRK")
+        out = _call(CHECK_COMMAND)
+        daily_out = _call(DAILY_COMMAND)
+        for text in (out, daily_out):
+            assert (
+                "reconciliation_stale_suspicion: census_absence=0,"
+                "superseded_by_newer_open_admission=1" in text
+            )
+            assert (
+                "reconciliation_stale_outcome: conclusive_no_exit=0,"
+                "missing_from_source=1,inconclusive=0,none=0" in text
+            )
+            assert SENTINEL_PRONT not in text
+            assert SENTINEL_ADM not in text

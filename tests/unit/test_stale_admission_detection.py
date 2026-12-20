@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta
-from typing import Sequence
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1217,4 +1217,331 @@ class TestEpisodeAwareDetection:
         assert transition_result["cases_created"] == 1
         assert (
             StaleAdmissionCase.objects.get().admission.patient_id == p_null.pk
+        )
+
+
+# ---------------------------------------------------------------------------
+# Slice 002: matched_admission_ids + missing_from_source classification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestSourceOutcomeClassification:
+    def test_upsert_and_persist_return_sorted_canonical_matched_admission_ids(
+        self,
+    ) -> None:
+        from apps.ingestion.services import (
+            persist_admissions_snapshot,
+            upsert_admission_snapshot,
+        )
+
+        patient = _make_patient("PRNT-S2-MATCH")
+        snapshot: list[dict[str, Any]] = [
+            {
+                "admission_key": "ADM_S2_B",
+                "admission_start": "2026-08-10 08:00:00",
+                "admission_end": None,
+                "ward": "UTI",
+                "bed": "01",
+            },
+            {
+                "admission_key": "ADM_S2_A",
+                "admission_start": "2026-08-01 08:00:00",
+                "admission_end": "2026-08-05 12:00:00",
+                "ward": "CM",
+                "bed": "02",
+            },
+        ]
+        upsert_result = upsert_admission_snapshot(patient, snapshot)
+        assert set(upsert_result.keys()) == {
+            "created",
+            "updated",
+            "ambiguous",
+            "matched_admission_ids",
+        }
+        expected_ids = sorted(
+            Admission.objects.filter(patient=patient).values_list(
+                "pk", flat=True
+            )
+        )
+        assert upsert_result["matched_admission_ids"] == expected_ids
+        assert all(
+            isinstance(pk, int) and not isinstance(pk, bool)
+            for pk in upsert_result["matched_admission_ids"]
+        )
+
+        # Duplicate item in same snapshot deduplicates matched_admission_ids,
+        # and empty snapshot returns [].
+        first_adm = Admission.objects.get(
+            patient=patient, source_admission_key="ADM_S2_B"
+        )
+        _, persisted_metrics = persist_admissions_snapshot(
+            patient_source_key="PRNT-S2-MATCH",
+            admissions_snapshot=[snapshot[0], snapshot[0]],
+        )
+        assert persisted_metrics["matched_admission_ids"] == [first_adm.pk]
+
+        _, empty_metrics = persist_admissions_snapshot(
+            patient_source_key="PRNT-S2-EMPTY",
+            admissions_snapshot=[],
+        )
+        assert empty_metrics["matched_admission_ids"] == []
+
+        # Period duplicate consolidation replaces deleted PK with canonical PK.
+        dup_patient = _make_patient("PRNT-S2-CONS")
+        canonical = Admission.objects.create(
+            patient=dup_patient,
+            source_system="tasy",
+            source_admission_key="ADM_CONS_1",
+            admission_date=_at(0),
+        )
+        duplicate = Admission.objects.create(
+            patient=dup_patient,
+            source_system="tasy",
+            source_admission_key="ADM_CONS_2",
+            admission_date=_at(0) + timedelta(minutes=30),
+        )
+        cons_result = upsert_admission_snapshot(
+            dup_patient,
+            [
+                {
+                    "admission_key": "ADM_CONS_2",
+                    "admission_start": _at(0).strftime("%Y-%m-%d %H:%M:%S"),
+                    "admission_end": None,
+                    "ward": "CM",
+                    "bed": "01",
+                }
+            ],
+        )
+        assert cons_result["matched_admission_ids"] == [canonical.pk]
+        assert not Admission.objects.filter(pk=duplicate.pk).exists()
+
+    def test_workers_record_structural_matched_admission_ids_in_stage_metric(
+        self,
+    ) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from django.core.management import call_command
+
+        from apps.ingestion.management.commands.process_ingestion_runs import (
+            Command as CurrentWorkerCommand,
+        )
+        from apps.ingestion.management.commands.process_ingestion_runs_persistent_session import (
+            Command as PersistentWorkerCommand,
+        )
+        from apps.ingestion.models import IngestionRunStageMetric
+
+        snapshot_cur = [
+            {
+                "admission_key": "ADM_W_CUR",
+                "admission_start": "2026-08-12 08:00:00",
+                "admission_end": None,
+                "ward": "CM",
+                "bed": "01",
+            }
+        ]
+        run_cur = IngestionRun.objects.create(
+            status="queued",
+            intent="admissions_only",
+            parameters_json={
+                "patient_record": "PRNT-W-CUR",
+                "intent": "admissions_only",
+            },
+        )
+        extractor_mock = MagicMock()
+        extractor_mock.get_admission_snapshot.return_value = snapshot_cur
+        with (
+            patch(
+                "apps.ingestion.management.commands.process_ingestion_runs"
+                ".PlaywrightEvolutionExtractor",
+                return_value=extractor_mock,
+            ),
+            patch(
+                "apps.ingestion.management.commands.process_ingestion_runs"
+                ".queue_demographics_only_run",
+                return_value=MagicMock(pk=1),
+            ),
+            patch.object(
+                CurrentWorkerCommand,
+                "_enqueue_most_recent_full_sync",
+                return_value=None,
+            ),
+        ):
+            call_command("process_ingestion_runs")
+
+        cur_adm = Admission.objects.get(source_admission_key="ADM_W_CUR")
+        cur_stage = IngestionRunStageMetric.objects.get(
+            run=run_cur, stage_name="admissions_capture", status="succeeded"
+        )
+        assert cur_stage.details_json == {
+            "matched_admission_ids": [cur_adm.pk]
+        }
+        assert "patient_record" not in cur_stage.details_json
+        assert "nome" not in cur_stage.details_json
+
+        snapshot_per = [
+            {
+                "admission_key": "ADM_W_PER",
+                "admission_start": "2026-08-12 08:00:00",
+                "admission_end": None,
+                "ward": "UTI",
+                "bed": "02",
+            }
+        ]
+        run_per = IngestionRun.objects.create(
+            status="queued",
+            intent="admissions_only",
+            parameters_json={
+                "patient_record": "PRNT-W-PER",
+                "intent": "admissions_only",
+            },
+        )
+        adapter_mock = MagicMock()
+        adapter_mock.get_admission_snapshot.return_value = snapshot_per
+        adapter_mock.restart_required = False
+        with (
+            patch.object(
+                PersistentWorkerCommand,
+                "_create_adapter",
+                return_value=adapter_mock,
+            ),
+            patch(
+                "apps.ingestion.management.commands"
+                ".process_ingestion_runs_persistent_session"
+                ".queue_demographics_only_run",
+                return_value=MagicMock(pk=2),
+            ),
+            patch(
+                "apps.ingestion.management.commands"
+                ".process_ingestion_runs_persistent_session"
+                ".enqueue_most_recent_admission_full_sync",
+                return_value=None,
+            ),
+        ):
+            call_command(
+                "process_ingestion_runs_persistent_session", max_runs=1
+            )
+
+        per_adm = Admission.objects.get(source_admission_key="ADM_W_PER")
+        per_stage = IngestionRunStageMetric.objects.get(
+            run=run_per, stage_name="admissions_capture", status="succeeded"
+        )
+        assert per_stage.details_json == {
+            "matched_admission_ids": [per_adm.pk]
+        }
+        assert "patient_record" not in per_stage.details_json
+        assert "nome" not in per_stage.details_json
+
+    def test_missing_from_source_classification_and_24h_cooldown(self) -> None:
+        from apps.ingestion.models import IngestionRunStageMetric
+
+        case, _, _ = _make_two_absence_case(
+            "PRNT-S2-MISS",
+            first_absence_at=_at(10),
+            last_absence_at=_at(15),
+        )
+        adm = case.admission
+        other_adm = Admission.objects.create(
+            patient=adm.patient,
+            source_system="tasy",
+            source_admission_key="ADM_S2_OTHER",
+            admission_date=_at(0),
+        )
+        sync_run = IngestionRun.objects.create(
+            status="succeeded",
+            intent="admissions_only",
+            finished_at=_at(30),
+            parameters_json={
+                "patient_record": "PRNT-S2-MISS",
+                "intent": "admissions_only",
+            },
+        )
+        IngestionRunStageMetric.objects.create(
+            run=sync_run,
+            stage_name="admissions_capture",
+            started_at=_at(29),
+            status="succeeded",
+            details_json={"matched_admission_ids": [other_adm.pk]},
+        )
+        case.last_enqueued_run = sync_run
+        case.last_enqueued_at = _at(29)
+        case.save(update_fields=["last_enqueued_run", "last_enqueued_at"])
+
+        classified = evaluate_and_enqueue_stale_admission_cases(now=_at(31))
+        assert classified["classified_missing_from_source"] == 1
+        case.refresh_from_db()
+        adm.refresh_from_db()
+        assert (
+            case.last_enqueue_outcome
+            == StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+        )
+        assert adm.discharge_date is None
+
+        before = evaluate_and_enqueue_stale_admission_cases(
+            now=_at(30) + CONCLUSIVE_NO_EXIT_COOLDOWN - timedelta(seconds=1)
+        )
+        assert before["skipped_cooldown"] == 1
+        assert before["enqueued_cases"] == 0
+
+        boundary = evaluate_and_enqueue_stale_admission_cases(
+            now=_at(30) + CONCLUSIVE_NO_EXIT_COOLDOWN
+        )
+        assert boundary["enqueued_cases"] == 1
+
+    def test_present_in_matched_ids_or_absent_details_is_conclusive_no_exit(
+        self,
+    ) -> None:
+        from apps.ingestion.models import IngestionRunStageMetric
+
+        case_in, _, _ = _make_two_absence_case(
+            "PRNT-S2-IN",
+            first_absence_at=_at(10),
+            last_absence_at=_at(15),
+        )
+        adm_in = case_in.admission
+        run_in = IngestionRun.objects.create(
+            status="succeeded",
+            intent="admissions_only",
+            finished_at=_at(30),
+            parameters_json={"patient_record": "PRNT-S2-IN"},
+        )
+        IngestionRunStageMetric.objects.create(
+            run=run_in,
+            stage_name="admissions_capture",
+            started_at=_at(29),
+            status="succeeded",
+            details_json={"matched_admission_ids": [adm_in.pk]},
+        )
+        case_in.last_enqueued_run = run_in
+        case_in.last_enqueued_at = _at(29)
+        case_in.save(update_fields=["last_enqueued_run", "last_enqueued_at"])
+
+        case_legacy, _, _ = _make_two_absence_case(
+            "PRNT-S2-LEG",
+            first_absence_at=_at(10),
+            last_absence_at=_at(15),
+        )
+        run_legacy = IngestionRun.objects.create(
+            status="succeeded",
+            intent="admissions_only",
+            finished_at=_at(30),
+            parameters_json={"patient_record": "PRNT-S2-LEG"},
+        )
+        case_legacy.last_enqueued_run = run_legacy
+        case_legacy.last_enqueued_at = _at(29)
+        case_legacy.save(
+            update_fields=["last_enqueued_run", "last_enqueued_at"]
+        )
+
+        classified = evaluate_and_enqueue_stale_admission_cases(now=_at(31))
+        assert classified["classified_conclusive"] == 2
+        case_in.refresh_from_db()
+        case_legacy.refresh_from_db()
+        assert (
+            case_in.last_enqueue_outcome
+            == StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
+        )
+        assert (
+            case_legacy.last_enqueue_outcome
+            == StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
         )

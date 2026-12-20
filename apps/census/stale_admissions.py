@@ -41,7 +41,7 @@ from apps.census.services import (
 )
 from apps.deaths.models import DeathRecord
 from apps.discharges.models import DischargeRecord
-from apps.ingestion.models import IngestionRun
+from apps.ingestion.models import IngestionRun, IngestionRunStageMetric
 from apps.ingestion.services import queue_admissions_only_run
 from apps.patients.models import (
     RECONCILIATION_STATUS_CONFLICT,
@@ -417,10 +417,40 @@ def _cooling_down(case: StaleAdmissionCase, moment: datetime) -> bool:
         return moment - case.last_outcome_at < INCONCLUSIVE_COOLDOWN
     if (
         case.last_enqueue_outcome
-        == StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
+        in (
+            StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT,
+            StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE,
+        )
     ):
         return moment - case.last_outcome_at < CONCLUSIVE_NO_EXIT_COOLDOWN
     return False
+
+
+def _matched_admission_ids_by_run(run_ids: list[int]) -> dict[int, list[int]]:
+    """Load structural matched admission PKs for succeeded admissions captures."""
+    if not run_ids:
+        return {}
+    by_run: dict[int, list[int]] = {}
+    rows = (
+        IngestionRunStageMetric.objects.filter(
+            run_id__in=run_ids,
+            stage_name="admissions_capture",
+            status="succeeded",
+        )
+        .order_by("started_at", "pk")
+        .values_list("run_id", "details_json")
+    )
+    for run_id, details_json in rows:
+        if not isinstance(details_json, dict):
+            continue
+        matched = details_json.get("matched_admission_ids")
+        if isinstance(matched, list):
+            by_run[run_id] = [
+                pk
+                for pk in matched
+                if isinstance(pk, int) and not isinstance(pk, bool)
+            ]
+    return by_run
 
 
 def _active_admissions_only_records() -> set[str]:
@@ -471,6 +501,7 @@ def evaluate_and_enqueue_stale_admission_cases(
         "resolved_exit_confirmed": 0,
         "classified_inconclusive": 0,
         "classified_conclusive": 0,
+        "classified_missing_from_source": 0,
         "enqueued_cases": 0,
         "enqueued_conflict": 0,
         "skipped_active_run": 0,
@@ -518,6 +549,15 @@ def evaluate_and_enqueue_stale_admission_cases(
 
         # 2. Outcome classification at the next evaluation: run status
         #    plus admission/evidence state (admission still open here).
+        succeeded_run_ids = [
+            case.last_enqueued_run.pk
+            for case in open_cases
+            if case.last_enqueued_run is not None
+            and not case.last_enqueue_outcome
+            and case.last_enqueued_run.status == "succeeded"
+        ]
+        matched_by_run = _matched_admission_ids_by_run(succeeded_run_ids)
+
         for case in open_cases:
             confirmation_run = case.last_enqueued_run
             if confirmation_run is None or case.last_enqueue_outcome:
@@ -536,9 +576,20 @@ def evaluate_and_enqueue_stale_admission_cases(
                 )
                 counters["classified_inconclusive"] += 1
             elif confirmation_run.status == "succeeded":
-                case.last_enqueue_outcome = (
-                    StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
-                )
+                matched_ids = matched_by_run.get(confirmation_run.pk)
+                if (
+                    matched_ids is not None
+                    and case.admission_id not in matched_ids
+                ):
+                    case.last_enqueue_outcome = (
+                        StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+                    )
+                    counters["classified_missing_from_source"] += 1
+                else:
+                    case.last_enqueue_outcome = (
+                        StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
+                    )
+                    counters["classified_conclusive"] += 1
                 case.last_outcome_at = confirmation_run.finished_at or moment
                 case.save(
                     update_fields=[
@@ -547,7 +598,6 @@ def evaluate_and_enqueue_stale_admission_cases(
                         "updated_at",
                     ]
                 )
-                counters["classified_conclusive"] += 1
 
         active_records = _active_admissions_only_records()
 

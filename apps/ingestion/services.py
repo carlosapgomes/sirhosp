@@ -802,7 +802,7 @@ def _consolidate_period_duplicates(
     admission_date: datetime | None,
     discharge_date: datetime | None,
     source_system: str,
-) -> None:
+) -> tuple[int, list[int]] | None:
     """Merge duplicate admissions for the same patient+period into one canonical.
 
     Canonical selection rules:
@@ -815,9 +815,13 @@ def _consolidate_period_duplicates(
         admission and records each deleted row's own external key as an alias
         of the canonical admission, so identity signals survive the delete.
       - Deletes non-canonical duplicate admissions.
+
+    Returns:
+      ``(canonical_id, deleted_ids)`` when consolidation merged duplicates,
+      or ``None`` when nothing was deleted.
     """
     if admission_date is None:
-        return
+        return None
 
     period_filter: dict[str, Any] = {
         "patient": patient,
@@ -831,7 +835,7 @@ def _consolidate_period_duplicates(
 
     duplicates = list(Admission.objects.filter(**period_filter))
     if len(duplicates) <= 1:
-        return
+        return None
 
     # Annotate event counts and pick canonical
     event_counts = {
@@ -845,7 +849,7 @@ def _consolidate_period_duplicates(
 
     non_canonical_ids = [a.id for a in non_canonical]
     if not non_canonical_ids:
-        return
+        return None
 
     with transaction.atomic():
         # PEND-S1 guard (D6): a candidate set carrying pending items is
@@ -854,7 +858,7 @@ def _consolidate_period_duplicates(
         if _period_set_has_pending_items(
             [canonical.id, *non_canonical_ids]
         ):
-            return
+            return None
 
         # Re-point events from non-canonical to canonical
         ClinicalEvent.objects.filter(
@@ -878,6 +882,7 @@ def _consolidate_period_duplicates(
 
         # Remove duplicate admissions
         Admission.objects.filter(id__in=non_canonical_ids).delete()
+    return canonical.id, non_canonical_ids
 
 
 _SOURCE_SYSTEM_CONFLICT_MESSAGE = (
@@ -959,7 +964,7 @@ def upsert_admission_snapshot(
     admissions_snapshot: list[dict[str, Any]],
     *,
     source_system: str | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Upsert a list of admission snapshots for a patient.
 
     Accepts admission period fields (`admission_start`, `admission_end`)
@@ -996,9 +1001,10 @@ def upsert_admission_snapshot(
           other non-empty value raises ``ValueError``.
 
     Returns:
-        dict with "created" (int), "updated" (int) and "ambiguous" (int)
-        counts. Ambiguous items fail closed: no admission is created or
-        changed for them.
+        dict with "created" (int), "updated" (int), "ambiguous" (int), and
+        "matched_admission_ids" (sorted unique list[int] of canonical
+        Admission PKs created or matched). Ambiguous items fail closed: no
+        admission is created or changed for them.
 
     Transactional boundary (PEND-S2, D5): each item/admission persists
     in its own transaction — resolved identity revalidated under the
@@ -1032,6 +1038,7 @@ def upsert_admission_snapshot(
     created = 0
     updated = 0
     ambiguous = 0
+    matched_ids: set[int] = set()
 
     for item in admissions_snapshot:
         admission_key = item.get("admission_key", "")
@@ -1115,6 +1122,8 @@ def upsert_admission_snapshot(
                     )
                     updated += 1
 
+            matched_ids.add(admission.pk)
+
             # Every observed external key is preserved as an alias of the
             # canonical admission (idempotent for the current key).
             ensure_admission_alias(
@@ -1134,14 +1143,23 @@ def upsert_admission_snapshot(
                 close_pending_items_for_confirmed_exit(admission=admission)
 
             # --- Consolidation (S2, legacy): merge duplicates for period ---
-            _consolidate_period_duplicates(
+            consolidated = _consolidate_period_duplicates(
                 patient,
                 admission_date,
                 discharge_date,
                 authoritative_source,
             )
+            if consolidated is not None:
+                canonical_id, deleted_ids = consolidated
+                matched_ids.difference_update(deleted_ids)
+                matched_ids.add(canonical_id)
 
-    return {"created": created, "updated": updated, "ambiguous": ambiguous}
+    return {
+        "created": created,
+        "updated": updated,
+        "ambiguous": ambiguous,
+        "matched_admission_ids": sorted(matched_ids),
+    }
 
 
 def persist_admissions_snapshot(
@@ -1149,7 +1167,7 @@ def persist_admissions_snapshot(
     patient_source_key: str,
     admissions_snapshot: list[dict[str, Any]],
     source_system: str = "tasy",
-) -> tuple[Patient, dict[str, int]]:
+) -> tuple[Patient, dict[str, Any]]:
     """Persist a patient and admissions snapshot through canonical services.
 
     Shared by the current and persistent-session workers' admissions capture
@@ -1167,23 +1185,28 @@ def persist_admissions_snapshot(
     - ``ambiguous`` counts snapshot items the identity resolver could not
       disambiguate; those items fail closed (no admission created or
       changed for them).
+    - ``matched_admission_ids`` lists sorted unique canonical ``Admission``
+      PKs created or matched during the snapshot (zero PHI).
 
     A ``Patient`` is always created (even for an empty snapshot) for
     traceability, matching the existing current-worker behavior.
 
-    Returns
-    ``(patient, {"seen": int, "created": int, "updated": int, "ambiguous": int})``.
+    Returns:
+        ``(patient, metrics)`` where ``metrics`` contains ``seen``,
+        ``created``, ``updated``, ``ambiguous``, and
+        ``matched_admission_ids``.
     """
     patient, _ = Patient.objects.get_or_create(
         source_system=source_system,
         patient_source_key=patient_source_key,
         defaults={"name": ""},
     )
-    adm_metrics: dict[str, int] = {
+    adm_metrics: dict[str, Any] = {
         "seen": len(admissions_snapshot),
         "created": 0,
         "updated": 0,
         "ambiguous": 0,
+        "matched_admission_ids": [],
     }
     if admissions_snapshot:
         upsert_result = upsert_admission_snapshot(
@@ -1194,8 +1217,29 @@ def persist_admissions_snapshot(
         adm_metrics["created"] = upsert_result.get("created", 0)
         adm_metrics["updated"] = upsert_result.get("updated", 0)
         adm_metrics["ambiguous"] = upsert_result.get("ambiguous", 0)
+        adm_metrics["matched_admission_ids"] = list(
+            upsert_result.get("matched_admission_ids", [])
+        )
         backfill_admission_ward_from_census(patient)
     return patient, adm_metrics
+
+
+def admissions_capture_stage_details(
+    adm_metrics: dict[str, Any],
+) -> dict[str, list[int]]:
+    """Build identity-free stage details carrying structural admission PKs."""
+    matched_ids = adm_metrics.get("matched_admission_ids")
+    if not isinstance(matched_ids, list):
+        return {}
+    return {
+        "matched_admission_ids": sorted(
+            {
+                pk
+                for pk in matched_ids
+                if isinstance(pk, int) and not isinstance(pk, bool)
+            }
+        )
+    }
 
 
 # ---------------------------------------------------------------------------

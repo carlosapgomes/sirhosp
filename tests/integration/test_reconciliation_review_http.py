@@ -64,7 +64,16 @@ T0 = datetime(2026, 3, 10, 9, 0, 0, tzinfo=TZ_LOCAL)
 SYNTH_NAME = "MARIA SINTETICA DA REVISAO"
 SYNTH_PRONT = "PRNT-REV-001"
 
-CSV_HEADERS = ["Tipo", "Status", "Prontuario", "Nome", "Referencia", "Detalhe"]
+CSV_HEADERS = [
+    "Tipo",
+    "Status",
+    "Prontuario",
+    "Nome",
+    "Referencia",
+    "Detalhe",
+    "Suspeita",
+    "Confirmacao",
+]
 
 
 def queue_url() -> str:
@@ -1158,3 +1167,87 @@ class TestReviewAdmins:
         assert response.status_code == 200
         assert SYNTH_PRONT in response.content.decode()
         del record
+
+
+@pytest.mark.django_db
+class TestSuspicionKindAndOutcomeVisibility:
+    def test_queue_detail_and_csv_expose_suspicion_kind_and_outcomes(
+        self, reviewer_client: Client, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        case_open = _make_case("PRNT-VIS-OPEN")
+        case_open.suspicion_kind = (
+            StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+        )
+        case_open.last_enqueue_outcome = (
+            StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
+        )
+        case_open.save(update_fields=["suspicion_kind", "last_enqueue_outcome"])
+
+        case_missing = _make_case("PRNT-VIS-MISS", name="PACIENTE ESTORNO")
+        case_missing.suspicion_kind = (
+            StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+        )
+        case_missing.last_enqueue_outcome = (
+            StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+        )
+        case_missing.save(
+            update_fields=["suspicion_kind", "last_enqueue_outcome"]
+        )
+
+        content = reviewer_client.get(queue_url()).content.decode()
+        assert "Ausência no censo" in content
+        assert "Sobreposta por internação mais recente" in content
+        assert "Aberta na fonte (AGHU)" in content
+        assert "Ausente na fonte (possível estorno)" in content
+
+        # Filter by outcome
+        only_missing = reviewer_client.get(
+            queue_url(), {"status": "missing_from_source"}
+        ).content.decode()
+        assert "PRNT-VIS-MISS" in only_missing
+        assert "PRNT-VIS-OPEN" not in only_missing
+
+        only_aghu = reviewer_client.get(
+            queue_url(), {"status": "conclusive_no_exit"}
+        ).content.decode()
+        assert "PRNT-VIS-OPEN" in only_aghu
+        assert "PRNT-VIS-MISS" not in only_aghu
+
+        # Filter by suspicion_kind
+        only_superseded = reviewer_client.get(
+            queue_url(),
+            {"suspicion_kind": "superseded_by_newer_open_admission"},
+        ).content.decode()
+        assert "PRNT-VIS-MISS" in only_superseded
+        assert "PRNT-VIS-OPEN" not in only_superseded
+
+        # Case detail shows suspicion_kind and outcome label
+        detail_html = reviewer_client.get(
+            case_detail_url(case_missing)
+        ).content.decode()
+        assert "Sobreposta por internação mais recente" in detail_html
+        assert "Ausente na fonte (possível estorno)" in detail_html
+
+        # CSV export exposes suspicion_kind and outcome labels without PHI logs
+        with caplog.at_level(logging.INFO, logger="apps.services_portal.views"):
+            csv_resp = reviewer_client.get(export_url())
+            rows = list(csv.reader(io.StringIO(_consume(csv_resp))))
+        assert rows[0] == CSV_HEADERS
+        by_pront = {row[2]: row for row in rows[1:]}
+        assert by_pront["PRNT-VIS-OPEN"][1] == "Aberta na fonte (AGHU)"
+        assert by_pront["PRNT-VIS-OPEN"][6] == "Ausência no censo"
+        assert by_pront["PRNT-VIS-OPEN"][7] == "Aberta na fonte (AGHU)"
+        assert (
+            by_pront["PRNT-VIS-MISS"][1]
+            == "Ausente na fonte (possível estorno)"
+        )
+        assert (
+            by_pront["PRNT-VIS-MISS"][6]
+            == "Sobreposta por internação mais recente"
+        )
+        assert (
+            by_pront["PRNT-VIS-MISS"][7]
+            == "Ausente na fonte (possível estorno)"
+        )
+        assert "PRNT-VIS-MISS" not in caplog.text
+        assert "PACIENTE ESTORNO" not in caplog.text

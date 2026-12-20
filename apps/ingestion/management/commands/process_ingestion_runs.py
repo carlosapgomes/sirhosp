@@ -49,7 +49,10 @@ from apps.ingestion.models import (
     IngestionRun,
     IngestionRunAttempt,
 )
-from apps.ingestion.services import queue_demographics_only_run
+from apps.ingestion.services import (
+    admissions_capture_stage_details,
+    queue_demographics_only_run,
+)
 
 # Default path to internalized legacy Playwright script (MVP path2).
 DEFAULT_SCRIPT_PATH = str(
@@ -669,6 +672,7 @@ class Command(BaseCommand):
             stage_name="admissions_capture",
             status="succeeded",
             started_at=adm_stage_start,
+            details_json=admissions_capture_stage_details(adm_metrics),
         )
 
         # Admissions-only: persist metrics and succeed, no gap planning
@@ -1084,6 +1088,7 @@ class Command(BaseCommand):
             stage_name="admissions_capture",
             status="succeeded",
             started_at=adm_stage_start,
+            details_json=admissions_capture_stage_details(adm_metrics),
         )
 
         # ------------------------------------------------------------------

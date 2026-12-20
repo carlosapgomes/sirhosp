@@ -1336,3 +1336,123 @@ class TestReconciliationRender:
             "gap=2 gap_first_date=2026-06-01 gap_last_date=2026-06-03"
             in output
         )
+
+
+class TestStaleCaseBreakdownHealth:
+    def test_stale_case_breakdown_exposes_suspicion_kind_outcome_and_labels(
+        self,
+    ):
+        from apps.ingestion.pipeline_health import (
+            STALE_ENQUEUE_OUTCOME_LABELS,
+            STALE_SUSPICION_KIND_LABELS,
+        )
+
+        assert (
+            STALE_ENQUEUE_OUTCOME_LABELS[
+                StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
+            ]
+            == "Aberta na fonte (AGHU)"
+        )
+        assert (
+            STALE_ENQUEUE_OUTCOME_LABELS[
+                StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+            ]
+            == "Ausente na fonte (possível estorno)"
+        )
+        assert (
+            STALE_SUSPICION_KIND_LABELS[
+                StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+            ]
+            == "Ausência no censo"
+        )
+        assert (
+            STALE_SUSPICION_KIND_LABELS[
+                StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+            ]
+            == "Sobreposta por internação mais recente"
+        )
+
+        c1 = _open_stale_case(first_absence_at=_hours_ago(5))
+        c1.suspicion_kind = StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+        c1.last_enqueue_outcome = (
+            StaleAdmissionCase.EnqueueOutcome.CONCLUSIVE_NO_EXIT
+        )
+        c1.save(update_fields=["suspicion_kind", "last_enqueue_outcome"])
+
+        p2 = Patient.objects.create(
+            patient_source_key=f"{SENTINEL_PATIENT}-2",
+            source_system="tasy",
+            name=SENTINEL_NAME,
+        )
+        a2 = Admission.objects.create(
+            patient=p2,
+            source_system="tasy",
+            source_admission_key=f"{SENTINEL_ADMISSION}-2",
+            admission_date=T_BASE - timedelta(days=2),
+        )
+        c2 = StaleAdmissionCase.objects.create(
+            admission=a2,
+            suspicion_kind=(
+                StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+            ),
+            first_absence_run=_census_run(_hours_ago(4)),
+            first_absence_at=_hours_ago(4),
+            last_absence_run=_census_run(_hours_ago(3)),
+            last_absence_at=_hours_ago(3),
+            last_enqueue_outcome=(
+                StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+            ),
+        )
+        del c2
+
+        # Resolved case must not be counted.
+        p3 = Patient.objects.create(
+            patient_source_key=f"{SENTINEL_PATIENT}-3",
+            source_system="tasy",
+            name=SENTINEL_NAME,
+        )
+        a3 = Admission.objects.create(
+            patient=p3,
+            source_system="tasy",
+            source_admission_key=f"{SENTINEL_ADMISSION}-3",
+            admission_date=T_BASE - timedelta(days=2),
+        )
+        StaleAdmissionCase.objects.create(
+            admission=a3,
+            suspicion_kind=(
+                StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+            ),
+            first_absence_run=_census_run(_hours_ago(6)),
+            first_absence_at=_hours_ago(6),
+            last_absence_run=_census_run(_hours_ago(5)),
+            last_absence_at=_hours_ago(5),
+            resolved_at=timezone.now(),
+            resolution_reason=StaleAdmissionCase.ResolutionReason.EXIT_CONFIRMED,
+            last_enqueue_outcome=(
+                StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+            ),
+        )
+
+        stats, _ = _evaluate_reconciliation()
+        assert dict(stats.stale_cases.by_suspicion_kind) == {
+            "census_absence": 1,
+            "superseded_by_newer_open_admission": 1,
+        }
+        assert dict(stats.stale_cases.by_enqueue_outcome) == {
+            "conclusive_no_exit": 1,
+            "missing_from_source": 1,
+            "inconclusive": 0,
+            "none": 0,
+        }
+
+        output = _run_healthy()
+        assert (
+            "reconciliation_stale_suspicion: census_absence=1,"
+            "superseded_by_newer_open_admission=1" in output
+        )
+        assert (
+            "reconciliation_stale_outcome: conclusive_no_exit=1,"
+            "missing_from_source=1,inconclusive=0,none=0" in output
+        )
+        assert SENTINEL_PATIENT not in output
+        assert SENTINEL_ADMISSION not in output

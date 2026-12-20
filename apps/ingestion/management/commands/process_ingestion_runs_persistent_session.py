@@ -184,6 +184,7 @@ from apps.ingestion.models import (
     IngestionRunAttempt,
 )
 from apps.ingestion.services import (
+    admissions_capture_stage_details,
     enqueue_most_recent_admission_full_sync,
     persist_admissions_snapshot,
     queue_demographics_only_run,
@@ -1672,6 +1673,7 @@ class Command(BaseCommand):
 
         self._record_stage(
             run, "admissions_capture", "succeeded", stage_start,
+            details_json=admissions_capture_stage_details(adm_metrics),
         )
 
         # Persist metrics (counters come from database outcomes, never list
@@ -2130,6 +2132,7 @@ class Command(BaseCommand):
 
         self._record_stage(
             run, "admissions_capture", "succeeded", adm_stage_start,
+            details_json=admissions_capture_stage_details(adm_metrics),
         )
 
         # ------------------------------------------------------------------
