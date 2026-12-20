@@ -414,15 +414,35 @@ class StaleAdmissionCase(models.Model):
         REAPPEARED = "reappeared", "Reappeared in an accepted census"
         EXIT_CONFIRMED = "exit_confirmed", "Admission exit confirmed by reconciliation"
 
+    class SuspicionKind(models.TextChoices):
+        CENSUS_ABSENCE = "census_absence", "Absent from consecutive censuses"
+        SUPERSEDED_BY_NEWER_OPEN_ADMISSION = (
+            "superseded_by_newer_open_admission",
+            "Superseded by newer open admission",
+        )
+
     class EnqueueOutcome(models.TextChoices):
         INCONCLUSIVE = "inconclusive", "Inconclusive source confirmation"
         CONCLUSIVE_NO_EXIT = "conclusive_no_exit", "Source confirmed no exit"
+        MISSING_FROM_SOURCE = (
+            "missing_from_source",
+            "Missing from source capture",
+        )
 
     admission = models.ForeignKey(
         Admission,
         on_delete=models.CASCADE,
         related_name="stale_cases",
         help_text="Open canonical admission under conservative suspicion.",
+    )
+    suspicion_kind = models.CharField(
+        max_length=40,
+        choices=SuspicionKind.choices,
+        default=SuspicionKind.CENSUS_ABSENCE,
+        help_text=(
+            "Origin of the reconciliation suspicion: consecutive census "
+            "absence or shadowing by a newer open admission."
+        ),
     )
     first_absence_run = models.ForeignKey(
         "ingestion.IngestionRun",

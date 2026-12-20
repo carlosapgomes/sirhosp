@@ -886,6 +886,32 @@ class TestCaseModelAndLock:
                 last_absence_at=_at(4),
             )
 
+    def test_suspicion_kind_and_enqueue_outcome_choices(self) -> None:
+        assert (
+            StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+            == "census_absence"
+        )
+        assert (
+            StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+            == "superseded_by_newer_open_admission"
+        )
+        assert (
+            StaleAdmissionCase.EnqueueOutcome.MISSING_FROM_SOURCE
+            == "missing_from_source"
+        )
+
+        patient = _make_patient("PRNT-K2")
+        admission = _make_open_admission(patient, "ADM_K2")
+        run = _make_census_run(_at(0), occupied_pronts=[])
+        case = StaleAdmissionCase.objects.create(
+            admission=admission,
+            first_absence_run=run,
+            first_absence_at=_at(1),
+            last_absence_run=run,
+            last_absence_at=_at(2),
+        )
+        assert case.suspicion_kind == "census_absence"
+
     def test_sweep_lock_key_differs_from_orchestrator_key(self) -> None:
         from apps.census.orchestration import ADVISORY_LOCK_KEY
 
@@ -950,3 +976,245 @@ class TestIdentitySafety:
             == 0
         )
         del patient
+
+
+# ---------------------------------------------------------------------------
+# Episode-aware shadowing and no-transition absence coverage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestEpisodeAwareDetection:
+    def test_shadowing_respects_24h_grace_period_on_newest_admission(
+        self,
+    ) -> None:
+        patient = _make_patient("PRNT-M1")
+        older = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M1_OLD",
+            admission_date=_at(0) - timedelta(days=5),
+        )
+        newer = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M1_NEW",
+            admission_date=_at(0) - timedelta(hours=23, minutes=59),
+        )
+        census = _make_census_run(_at(0), occupied_pronts=["PRNT-M1"])
+
+        result = observe_accepted_census_run(run_id=census.pk, now=_at(0))
+
+        assert result["cases_created"] == 0
+        assert StaleAdmissionCase.objects.count() == 0
+        del older, newer
+
+    def test_shadowing_at_24h_boundary_creates_and_advances_while_present(
+        self,
+    ) -> None:
+        patient = _make_patient("PRNT-M2")
+        older = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M2_OLD",
+            admission_date=_at(0) - timedelta(days=5),
+        )
+        newer = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M2_NEW",
+            admission_date=_at(0) - timedelta(hours=24),
+        )
+        c1 = _make_census_run(_at(0), occupied_pronts=["PRNT-M2"])
+
+        first = observe_accepted_census_run(run_id=c1.pk, now=_at(0))
+        assert first["cases_created"] == 1
+        assert first["cases_resolved_reappeared"] == 0
+        case = StaleAdmissionCase.objects.get()
+        assert case.admission_id == older.pk
+        assert (
+            case.suspicion_kind
+            == StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+        )
+        assert case.first_absence_run_id == c1.pk
+        assert case.last_absence_run_id == c1.pk
+        assert not _admissions_only_records()
+
+        # Idempotent on same run
+        again = observe_accepted_census_run(run_id=c1.pk, now=_at(5))
+        assert again["cases_created"] == 0
+        assert again["cases_advanced"] == 0
+        assert again["cases_resolved_reappeared"] == 0
+
+        # Second accepted census (still present): advances, never reappeared, enqueues
+        c2 = _make_census_run(_at(30), occupied_pronts=["PRNT-M2"])
+        second = observe_accepted_census_run(run_id=c2.pk, now=_at(30))
+        assert second["cases_advanced"] == 1
+        assert second["cases_resolved_reappeared"] == 0
+        confirmation = second["confirmation"]
+        assert isinstance(confirmation, dict)
+        assert confirmation["enqueued_cases"] == 1
+        assert _admissions_only_records() == ["PRNT-M2"]
+
+        case.refresh_from_db()
+        assert case.resolved_at is None
+        assert case.last_absence_run_id == c2.pk
+        older.refresh_from_db()
+        newer.refresh_from_db()
+        assert older.discharge_date is None
+        assert newer.discharge_date is None
+
+    def test_shadowed_admission_with_open_case_does_not_resolve_reappeared(
+        self,
+    ) -> None:
+        patient = _make_patient("PRNT-M3")
+        older = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M3_OLD",
+            admission_date=_at(0) - timedelta(days=5),
+        )
+        _make_census_run(_at(-60), occupied_pronts=["PRNT-M3"])
+        absent_run = _make_census_run(_at(-30), occupied_pronts=[])
+        observe_accepted_census_run(run_id=absent_run.pk, now=_at(-30))
+
+        # Newer admission is already >= 24h old when patient reappears in census
+        Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M3_NEW",
+            admission_date=_at(0) - timedelta(hours=24),
+        )
+        present_run = _make_census_run(
+            _at(0), occupied_pronts=["PRNT-M3"]
+        )
+
+        result = observe_accepted_census_run(
+            run_id=present_run.pk, now=_at(0)
+        )
+
+        assert result["cases_resolved_reappeared"] == 0
+        assert result["cases_advanced"] == 1
+        case = StaleAdmissionCase.objects.get(admission=older)
+        assert case.resolved_at is None
+        assert (
+            case.suspicion_kind
+            == StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+        )
+        assert case.last_absence_run_id == present_run.pk
+
+    def test_shadowing_tie_breaker_and_null_admission_date_ignored(
+        self,
+    ) -> None:
+        patient = _make_patient("PRNT-M4")
+        null_adm = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M4_NULL",
+            admission_date=None,
+        )
+        same_day_first = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M4_1",
+            admission_date=_at(0) - timedelta(days=2),
+        )
+        same_day_second = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M4_2",
+            admission_date=_at(0) - timedelta(days=2),
+        )
+        census = _make_census_run(_at(0), occupied_pronts=["PRNT-M4"])
+
+        result = observe_accepted_census_run(run_id=census.pk, now=_at(0))
+
+        assert result["cases_created"] == 1
+        case = StaleAdmissionCase.objects.get()
+        assert case.admission_id == same_day_first.pk
+        assert not StaleAdmissionCase.objects.filter(
+            admission=null_adm
+        ).exists()
+        assert not StaleAdmissionCase.objects.filter(
+            admission=same_day_second
+        ).exists()
+
+    def test_no_transition_absence_opens_case_after_24h_and_waits_for_next_run(
+        self,
+    ) -> None:
+        patient = _make_patient("PRNT-M5")
+        admission = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_M5",
+            admission_date=_at(0) - timedelta(hours=24),
+        )
+        _make_census_run(_at(-30), occupied_pronts=[])
+        c2 = _make_census_run(_at(0), occupied_pronts=[])
+
+        first = observe_accepted_census_run(run_id=c2.pk, now=_at(0))
+
+        assert first["cases_created"] == 1
+        confirmation = first["confirmation"]
+        assert isinstance(confirmation, dict)
+        assert confirmation["not_yet_eligible"] == 1
+        assert confirmation["enqueued_cases"] == 0
+        assert not _admissions_only_records()
+
+        case = StaleAdmissionCase.objects.get()
+        assert case.admission_id == admission.pk
+        assert (
+            case.suspicion_kind
+            == StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+        )
+        assert case.first_absence_run_id == c2.pk
+        assert case.last_absence_run_id == c2.pk
+
+        # Third accepted census >= 30 min later advances and enqueues
+        c3 = _make_census_run(_at(30), occupied_pronts=[])
+        second = observe_accepted_census_run(run_id=c3.pk, now=_at(30))
+        assert second["cases_advanced"] == 1
+        confirmation2 = second["confirmation"]
+        assert isinstance(confirmation2, dict)
+        assert confirmation2["enqueued_cases"] == 1
+        assert _admissions_only_records() == ["PRNT-M5"]
+        admission.refresh_from_db()
+        assert admission.discharge_date is None
+
+    def test_no_transition_absence_skips_under_24h_and_null_admission_date(
+        self,
+    ) -> None:
+        p_young = _make_patient("PRNT-M6")
+        Admission.objects.create(
+            patient=p_young,
+            source_system="tasy",
+            source_admission_key="ADM_M6",
+            admission_date=_at(0) - timedelta(hours=23, minutes=59),
+        )
+        p_null = _make_patient("PRNT-M7")
+        Admission.objects.create(
+            patient=p_null,
+            source_system="tasy",
+            source_admission_key="ADM_M7",
+            admission_date=None,
+        )
+        _make_census_run(_at(-30), occupied_pronts=[])
+        c2 = _make_census_run(_at(0), occupied_pronts=[])
+
+        result = observe_accepted_census_run(run_id=c2.pk, now=_at(0))
+
+        assert result["cases_created"] == 0
+        assert StaleAdmissionCase.objects.count() == 0
+
+        # Null admission_date still triggers on an explicit present->absent transition
+        p_young.admissions.all().delete()
+        c3 = _make_census_run(_at(10), occupied_pronts=["PRNT-M7"])
+        observe_accepted_census_run(run_id=c3.pk, now=_at(10))
+        c4 = _make_census_run(_at(20), occupied_pronts=[])
+        transition_result = observe_accepted_census_run(
+            run_id=c4.pk, now=_at(20)
+        )
+        assert transition_result["cases_created"] == 1
+        assert (
+            StaleAdmissionCase.objects.get().admission.patient_id == p_null.pk
+        )

@@ -26,6 +26,7 @@ Conservative stale-admission detection from accepted complete census runs:
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -54,6 +55,7 @@ logger = logging.getLogger(__name__)
 CONCLUSIVE_NO_EXIT_COOLDOWN = timedelta(hours=24)
 INCONCLUSIVE_COOLDOWN = timedelta(hours=6)
 MIN_ELIGIBILITY_IDLE = timedelta(minutes=30)
+ADMISSION_AGE_GRACE = timedelta(hours=24)
 MAX_ENQUEUES_PER_CYCLE = 100
 
 STALE_ADMISSION_SWEEP_LOCK_KEY = 31082025
@@ -173,6 +175,79 @@ def _patient_record(patient: Patient) -> str | None:
     return key or None
 
 
+def _shadowed_open_admission_ids(
+    open_admissions: list[Admission],
+    moment: datetime,
+) -> set[int]:
+    """Return canonical open admission PKs shadowed by a newer open episode.
+
+    Per patient, admissions with non-null ``admission_date`` are ordered by
+    ``(admission_date, pk)``. When at least two exist and the newest ``N`` is
+    at least 24 hours old at ``moment``, every older open admission is
+    shadowed.
+    """
+    by_patient: dict[int, list[tuple[datetime, int]]] = defaultdict(list)
+    for admission in open_admissions:
+        if admission.admission_date is None:
+            continue
+        by_patient[admission.patient_id].append(
+            (admission.admission_date, admission.pk)
+        )
+
+    shadowed: set[int] = set()
+    for group in by_patient.values():
+        if len(group) < 2:
+            continue
+        group.sort()
+        newest_date, _ = group[-1]
+        if moment - newest_date < ADMISSION_AGE_GRACE:
+            continue
+        shadowed.update(pk for _, pk in group[:-1])
+    return shadowed
+
+
+def _record_case_observation(
+    admission: Admission,
+    accepted: _AcceptedCensusRun,
+    open_case: StaleAdmissionCase | None,
+    suspicion_kind: str,
+) -> tuple[bool, bool]:
+    """Create or idempotently advance an open ``StaleAdmissionCase``.
+
+    Returns ``(created, advanced)``.
+    """
+    if open_case is None:
+        StaleAdmissionCase.objects.create(
+            admission=admission,
+            suspicion_kind=suspicion_kind,
+            first_absence_run_id=accepted.run_id,
+            first_absence_at=accepted.captured_at,
+            last_absence_run_id=accepted.run_id,
+            last_absence_at=accepted.captured_at,
+        )
+        return True, False
+
+    if open_case.last_absence_run_id == accepted.run_id:
+        return False, False
+
+    open_case.last_absence_run_id = accepted.run_id
+    open_case.last_absence_at = accepted.captured_at
+    update_fields = [
+        "last_absence_run",
+        "last_absence_at",
+        "updated_at",
+    ]
+    if (
+        suspicion_kind
+        == StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+        and open_case.suspicion_kind != suspicion_kind
+    ):
+        open_case.suspicion_kind = suspicion_kind
+        update_fields.append("suspicion_kind")
+    open_case.save(update_fields=update_fields)
+    return False, True
+
+
 # ---------------------------------------------------------------------------
 # Post-census observation
 # ---------------------------------------------------------------------------
@@ -183,7 +258,7 @@ def observe_accepted_census_run(
     *,
     now: datetime | None = None,
 ) -> dict[str, object]:
-    """Record absence observations for one accepted complete census run.
+    """Record absence and shadowing observations for an accepted census run.
 
     Best-effort post-census hook: the orchestrator guards this call so an
     unexpected failure never fails the census cycle nor leaks its lock.
@@ -214,16 +289,26 @@ def observe_accepted_census_run(
             for case in open_cases
             if case.admission.merged_into_id is None
         }
+        open_admissions = list(
+            Admission.objects.filter(
+                discharge_date__isnull=True
+            ).select_related("patient")
+        )
+        shadowed_ids = _shadowed_open_admission_ids(open_admissions, moment)
 
         # 1. Reappearance resolves census-only suspicion without source
         #    mutation (explicit exit evidence stays untouched). Evidence-
         #    resolved admissions (discharge_date already set) are skipped
         #    here so the settled step closes their case as ``exit_confirmed``
         #    (RPSA-S6 fix: reappearance must never relabel those cases).
+        #    Shadowed older admissions never resolve as reappeared when
+        #    the patient is present for a newer open episode.
         for case in open_cases:
             if case.admission.merged_into_id is not None:
                 continue
             if case.admission.discharge_date is not None:
+                continue
+            if case.admission_id in shadowed_ids:
                 continue
             record = _patient_record(case.admission.patient)
             if record is None or record not in accepted.occupied_keys:
@@ -241,42 +326,58 @@ def observe_accepted_census_run(
             )
             resolved += 1
 
-        # 2. Absences: advance open cases idempotently; start one case per
-        #    open canonical admission on a presence-to-absence transition.
+        # 2. Shadowed admissions and absences: advance open cases
+        #    idempotently; track shadowed admissions even while present and
+        #    start census_absence cases on a presence-to-absence transition
+        #    or two consecutive absences once the admission is >= 24h old.
         preceding: _AcceptedCensusRun | None = None
-        for admission in Admission.objects.filter(
-            discharge_date__isnull=True
-        ).select_related("patient"):
+        preceding_checked = False
+        for admission in open_admissions:
+            open_case = cases_by_admission.get(admission.pk)
+            if admission.pk in shadowed_ids:
+                was_created, was_advanced = _record_case_observation(
+                    admission,
+                    accepted,
+                    open_case,
+                    StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION,
+                )
+                created += int(was_created)
+                advanced += int(was_advanced)
+                continue
+
             record = _patient_record(admission.patient)
             if record is None or record in accepted.occupied_keys:
                 continue
-            open_case = cases_by_admission.get(admission.pk)
             if open_case is not None:
-                if open_case.last_absence_run_id == accepted.run_id:
-                    continue  # same run observed twice: idempotent
-                open_case.last_absence_run_id = accepted.run_id
-                open_case.last_absence_at = accepted.captured_at
-                open_case.save(
-                    update_fields=[
-                        "last_absence_run",
-                        "last_absence_at",
-                        "updated_at",
-                    ]
+                was_created, was_advanced = _record_case_observation(
+                    admission,
+                    accepted,
+                    open_case,
+                    open_case.suspicion_kind,
                 )
-                advanced += 1
+                created += int(was_created)
+                advanced += int(was_advanced)
                 continue
-            if preceding is None:
+            if not preceding_checked:
                 preceding = _preceding_accepted_run(accepted)
-            if preceding is None or record not in preceding.occupied_keys:
-                continue  # baseline or no presence-to-absence transition
-            StaleAdmissionCase.objects.create(
-                admission=admission,
-                first_absence_run_id=accepted.run_id,
-                first_absence_at=accepted.captured_at,
-                last_absence_run_id=accepted.run_id,
-                last_absence_at=accepted.captured_at,
+                preceding_checked = True
+            if preceding is None:
+                continue  # baseline first census creates no cases
+            has_transition = record in preceding.occupied_keys
+            has_mature_no_transition = (
+                admission.admission_date is not None
+                and moment - admission.admission_date >= ADMISSION_AGE_GRACE
             )
-            created += 1
+            if not (has_transition or has_mature_no_transition):
+                continue
+            was_created, was_advanced = _record_case_observation(
+                admission,
+                accepted,
+                None,
+                StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE,
+            )
+            created += int(was_created)
+            advanced += int(was_advanced)
 
     logger.info(
         "stale-admission observation: run=%d created=%d advanced=%d "

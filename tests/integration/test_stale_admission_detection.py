@@ -482,3 +482,120 @@ class TestConflictRouteIntegration:
         call_command("reconcile_stale_admissions")
 
         assert not _admissions_only_records()
+
+
+# ---------------------------------------------------------------------------
+# Episode-aware shadowing and no-transition absence (integration)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+class TestEpisodeAwareIntegration:
+    def test_shadowed_admission_persists_and_enqueues_without_reappeared(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        now = timezone.now()
+        patient = _make_patient("PRNT-EP1")
+        older = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_EP1_OLD",
+            admission_date=now - timedelta(days=5),
+        )
+        newer = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_EP1_NEW",
+            admission_date=now - timedelta(hours=25),
+        )
+        simulator = _CensusCycleSimulator()
+        simulator.queue_run(
+            now - timedelta(minutes=40), occupied_pronts=["PRNT-EP1"]
+        )
+        simulator.queue_run(
+            now - timedelta(minutes=5), occupied_pronts=["PRNT-EP1"]
+        )
+
+        with mock.patch(
+            "apps.census.orchestration.call_command",
+            side_effect=simulator,
+        ):
+            first = run_single_cycle(min_interval_minutes=0)
+            second = run_single_cycle(min_interval_minutes=0)
+
+        assert first["outcome"] == "success"
+        assert first["absence_observation"]["cases_created"] == 1
+        assert first["absence_observation"]["cases_resolved_reappeared"] == 0
+        assert second["outcome"] == "success"
+        assert second["absence_observation"]["cases_advanced"] == 1
+        assert second["absence_observation"]["cases_resolved_reappeared"] == 0
+        assert (
+            second["absence_observation"]["confirmation"]["enqueued_cases"]
+            == 1
+        )
+        assert _admissions_only_records() == ["PRNT-EP1"]
+
+        case = StaleAdmissionCase.objects.get()
+        assert case.admission_id == older.pk
+        assert (
+            case.suspicion_kind
+            == StaleAdmissionCase.SuspicionKind.SUPERSEDED_BY_NEWER_OPEN_ADMISSION
+        )
+        assert case.resolved_at is None
+        older.refresh_from_db()
+        newer.refresh_from_db()
+        assert older.discharge_date is None
+        assert newer.discharge_date is None
+
+    def test_no_transition_two_census_absence_opens_and_confirms(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        now = timezone.now()
+        patient = _make_patient("PRNT-EP2")
+        admission = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_EP2",
+            admission_date=now - timedelta(hours=25),
+        )
+        # Preceding accepted run also lacked the patient (no transition).
+        _make_census_run(now - timedelta(minutes=90), occupied_pronts=[])
+        simulator = _CensusCycleSimulator()
+        simulator.queue_run(now - timedelta(minutes=40), occupied_pronts=[])
+        simulator.queue_run(now - timedelta(minutes=5), occupied_pronts=[])
+
+        with mock.patch(
+            "apps.census.orchestration.call_command",
+            side_effect=simulator,
+        ):
+            first = run_single_cycle(min_interval_minutes=0)
+            second = run_single_cycle(min_interval_minutes=0)
+
+        assert first["outcome"] == "success"
+        assert first["absence_observation"]["cases_created"] == 1
+        assert (
+            first["absence_observation"]["confirmation"]["enqueued_cases"]
+            == 0
+        )
+        assert second["outcome"] == "success"
+        assert second["absence_observation"]["cases_advanced"] == 1
+        assert (
+            second["absence_observation"]["confirmation"]["enqueued_cases"]
+            == 1
+        )
+        assert _admissions_only_records() == ["PRNT-EP2"]
+
+        case = StaleAdmissionCase.objects.get()
+        assert case.admission_id == admission.pk
+        assert (
+            case.suspicion_kind
+            == StaleAdmissionCase.SuspicionKind.CENSUS_ABSENCE
+        )
+        assert case.first_absence_run_id == simulator.created_runs[0].pk
+        assert case.last_absence_run_id == simulator.created_runs[1].pk
+        admission.refresh_from_db()
+        assert admission.discharge_date is None
