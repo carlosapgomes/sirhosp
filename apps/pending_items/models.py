@@ -63,11 +63,23 @@ ACTION_CHOICES = [
     (ACTION_FINALIZED, "Finalizada"),
 ]
 
-INELIGIBLE_MESSAGE = (
-    "Não há registro de internação ativa para o paciente no momento. "
+ABSENT_FROM_CENSUS_MESSAGE = (
+    "O paciente não consta no censo atual. "
+    "Cadastre ou edite pendências apenas enquanto o paciente estiver no censo."
+)
+"""PI-03 notice when the patient is absent from the latest census photo."""
+
+NO_OPEN_ADMISSION_MESSAGE = (
+    "Ainda não há internação ativa espelhada para o paciente no momento. "
     "Entre em contato com o administrador."
 )
-"""Exact PI-03 notice for absent/ambiguous current admissions."""
+"""PI-03 notice when no canonical open admission exists for the patient."""
+
+AMBIGUOUS_ADMISSION_MESSAGE = (
+    "Há múltiplas internações em aberto ou registros conflitantes no censo "
+    "sem desambiguação automática. Entre em contato com o administrador."
+)
+"""PI-03 notice for unresolved ambiguity in census or open admissions."""
 
 NOT_CURRENT_MESSAGE = (
     "Esta não é a internação atual do paciente. "

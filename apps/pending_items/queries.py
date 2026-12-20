@@ -12,7 +12,8 @@ the explicit contextual lookup stays available elsewhere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from django.contrib.auth.models import User
@@ -27,6 +28,7 @@ from apps.census.models import (
     Specialty,
 )
 from apps.patients.models import Admission, Patient
+from apps.patients.services import TZ_ADMISSION_IDENTITY
 from apps.pending_items.models import (
     FINAL_STATUSES,
     STATUS_ACTIVE,
@@ -150,6 +152,7 @@ CUT_OK = "ok"
 CUT_ABSENT = "absent"
 CUT_AMBIGUOUS_IDENTITY = "ambiguous_identity"
 CUT_AMBIGUOUS_OCCUPATION = "ambiguous_occupation"
+CUT_NO_OPEN_ADMISSION = "no_open_admission"
 CUT_MULTIPLE_OPEN = "multiple_open"
 
 
@@ -163,11 +166,37 @@ class PatientCutClassification:
     occupation: tuple[str, str] | None
 
 
+def _parse_census_admission_date(raw_date: str | None) -> date | None:
+    text = (raw_date or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%d/%m/%Y").date()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _resolve_census_admission_date(raw_dates: Iterable[str]) -> date | None:
+    """Parse DD/MM/AAAA census dates; fail closed on blank, bad, or conflict."""
+    parsed = {_parse_census_admission_date(raw) for raw in raw_dates}
+    if len(parsed) != 1:
+        return None
+    return next(iter(parsed))
+
+
+def _local_admission_date(admission_date: datetime | None) -> date | None:
+    if admission_date is None:
+        return None
+    return admission_date.astimezone(TZ_ADMISSION_IDENTITY).date()
+
+
 def classify_patient(
     *,
     cells: set[tuple[str, str]],
     identity_rows: list[tuple[int, str]],
     open_ids: list[int],
+    census_admission_date: date | None = None,
+    open_admission_dates: dict[int, date | None] | None = None,
 ) -> PatientCutClassification:
     """Classify one patient against the shared conservative rule.
 
@@ -175,8 +204,11 @@ def classify_patient(
     photo for the record key (equivalent repetitions count once);
     ``identity_rows`` are ``(patient_pk, name)`` candidates sharing the
     record key; ``open_ids`` are the canonical open admission ids of the
-    unique candidate (ignored otherwise). Pure on purpose: the aggregate
-    feeds it from bulk queries, the eligibility from single-patient ones.
+    unique candidate (ignored otherwise). When multiple open admissions exist,
+    ``census_admission_date`` disambiguates iff it uniquely matches one
+    admission's local date in ``open_admission_dates``. Pure on purpose:
+    the aggregate feeds it from bulk queries, the eligibility from
+    single-patient ones.
     """
     if not cells:
         return PatientCutClassification(CUT_ABSENT, None, None, None)
@@ -189,12 +221,26 @@ def classify_patient(
             CUT_AMBIGUOUS_IDENTITY, None, None, None
         )
     patient_id, _name = identity_rows[0]
-    if len(open_ids) != 1:
+    if len(open_ids) == 0:
         return PatientCutClassification(
-            CUT_MULTIPLE_OPEN, patient_id, None, None
+            CUT_NO_OPEN_ADMISSION, patient_id, None, None
         )
+    if len(open_ids) == 1:
+        return PatientCutClassification(
+            CUT_OK, patient_id, open_ids[0], next(iter(cells))
+        )
+    if census_admission_date is not None and open_admission_dates is not None:
+        matched = [
+            aid
+            for aid in open_ids
+            if open_admission_dates.get(aid) == census_admission_date
+        ]
+        if len(matched) == 1:
+            return PatientCutClassification(
+                CUT_OK, patient_id, matched[0], next(iter(cells))
+            )
     return PatientCutClassification(
-        CUT_OK, patient_id, open_ids[0], next(iter(cells))
+        CUT_MULTIPLE_OPEN, patient_id, None, None
     )
 
 
@@ -206,6 +252,8 @@ class PatientCutDetail:
     cells: set[tuple[str, str]]
     identity_rows: list[tuple[int, str]]
     open_ids: list[int]
+    census_admission_date: date | None = None
+    open_admission_dates: dict[int, date | None] = field(default_factory=dict)
 
 
 def resolve_patient_detail(source_key: str) -> PatientCutDetail:
@@ -213,12 +261,16 @@ def resolve_patient_detail(source_key: str) -> PatientCutDetail:
     latest = latest_captured_at()
     if latest is None:
         return PatientCutDetail(False, set(), [], [])
-    cells = set(
+    snapshot_rows = list(
         CensusSnapshot.objects.filter(
             captured_at=latest,
             bed_status=BedStatus.OCCUPIED,
             prontuario=source_key,
-        ).values_list("setor", "leito")
+        ).values_list("setor", "leito", "data_internacao")
+    )
+    cells = {(setor, leito) for setor, leito, _data_internacao in snapshot_rows}
+    census_admission_date = _resolve_census_admission_date(
+        data_internacao for _setor, _leito, data_internacao in snapshot_rows
     )
     identity_rows = list(
         Patient.objects.filter(patient_source_key=source_key).values_list(
@@ -226,16 +278,26 @@ def resolve_patient_detail(source_key: str) -> PatientCutDetail:
         )
     )
     open_ids: list[int] = []
+    open_admission_dates: dict[int, date | None] = {}
     if len(identity_rows) == 1:
-        open_ids = list(
+        for aid, admitted_at in (
             Admission.objects.filter(
                 patient_id=identity_rows[0][0],
                 discharge_date__isnull=True,
             )
             .order_by("pk")
-            .values_list("pk", flat=True)
-        )
-    return PatientCutDetail(True, cells, identity_rows, open_ids)
+            .values_list("pk", "admission_date")
+        ):
+            open_ids.append(aid)
+            open_admission_dates[aid] = _local_admission_date(admitted_at)
+    return PatientCutDetail(
+        True,
+        cells,
+        identity_rows,
+        open_ids,
+        census_admission_date=census_admission_date,
+        open_admission_dates=open_admission_dates,
+    )
 
 
 def resolve_length_of_stay_days(
@@ -277,6 +339,7 @@ def resolve_current_cut(now: datetime | None = None) -> CurrentCut:
     if latest is None:
         return CurrentCut(captured_at=None, occupations={})
     beds: dict[str, set[tuple[str, str]]] = {}
+    raw_admission_dates: dict[str, list[str]] = {}
     first_cell: dict[tuple[str, str, str], tuple[str, str, int | None]] = {}
     rows = (
         CensusSnapshot.objects.filter(
@@ -286,11 +349,20 @@ def resolve_current_cut(now: datetime | None = None) -> CurrentCut:
         .order_by("pk")
         .values_list(
             "prontuario", "setor", "leito", "especialidade", "nome",
-            "tempo_internacao",
+            "tempo_internacao", "data_internacao",
         )
     )
-    for prontuario, setor, leito, especialidade, nome, tempo in rows:
+    for (
+        prontuario,
+        setor,
+        leito,
+        especialidade,
+        nome,
+        tempo,
+        data_internacao,
+    ) in rows:
         beds.setdefault(prontuario, set()).add((setor, leito))
+        raw_admission_dates.setdefault(prontuario, []).append(data_internacao)
         first_cell.setdefault(
             (prontuario, setor, leito), (especialidade, nome, tempo)
         )
@@ -320,10 +392,18 @@ def resolve_current_cut(now: datetime | None = None) -> CurrentCut:
     occupations: dict[int, CurrentOccupation] = {}
     for key, identity_rows in identified.items():
         open_rows = open_by_patient.get(identity_rows[0][0], [])
+        open_admission_dates = {
+            aid: _local_admission_date(admitted_at)
+            for aid, admitted_at in open_rows
+        }
         outcome = classify_patient(
             cells=single[key],
             identity_rows=identity_rows,
             open_ids=[aid for aid, _admitted_at in open_rows],
+            census_admission_date=_resolve_census_admission_date(
+                raw_admission_dates.get(key, ())
+            ),
+            open_admission_dates=open_admission_dates,
         )
         if outcome.status != CUT_OK:
             continue

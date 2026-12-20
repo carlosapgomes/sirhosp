@@ -20,8 +20,10 @@ from django.test import Client
 from apps.census.models import BedStatus, CensusSnapshot
 from apps.patients.models import Admission, Patient
 from apps.pending_items.models import (
+    ABSENT_FROM_CENSUS_MESSAGE,
     ACTION_CREATED,
-    INELIGIBLE_MESSAGE,
+    AMBIGUOUS_ADMISSION_MESSAGE,
+    NOT_CURRENT_MESSAGE,
     OUTRO_SLUG,
     STATUS_ACTIVE,
     STATUS_CLOSED_UNRESOLVED,
@@ -68,6 +70,7 @@ def _make_census_row(
     setor: str = "CLINICA MEDICA",
     leito: str = "L01",
     captured_at: str = "2026-06-10T08:00:00",
+    data_internacao: str = "",
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         captured_at=_dt(captured_at),
@@ -75,6 +78,7 @@ def _make_census_row(
         leito=leito,
         prontuario=prontuario,
         nome="PACIENTE SINTETICO",
+        data_internacao=data_internacao,
         bed_status=BedStatus.OCCUPIED,
     )
 
@@ -170,7 +174,7 @@ class TestContextualPage:
             f"/admissions/{admission.pk}/pending-items/"
         )
         assert response.status_code == 200
-        assert INELIGIBLE_MESSAGE in response.content.decode()
+        assert ABSENT_FROM_CENSUS_MESSAGE in response.content.decode()
 
     def test_reader_sees_no_write_actions(
         self, reader_client: Client
@@ -291,7 +295,7 @@ class TestWriteEndpoints:
             {"item_type": str(outro.pk), "description": "sem censo"},
         )
         assert response.status_code == 403
-        assert INELIGIBLE_MESSAGE in response.content.decode()
+        assert ABSENT_FROM_CENSUS_MESSAGE in response.content.decode()
         assert PendingItem.objects.count() == 0
 
     def test_create_post_blocked_with_conflicting_census(
@@ -308,7 +312,7 @@ class TestWriteEndpoints:
             {"item_type": str(outro.pk), "description": "censo conflitante"},
         )
         assert response.status_code == 403
-        assert INELIGIBLE_MESSAGE in response.content.decode()
+        assert AMBIGUOUS_ADMISSION_MESSAGE in response.content.decode()
         assert PendingItem.objects.count() == 0
         assert Admission.objects.count() == before
 
@@ -325,7 +329,63 @@ class TestWriteEndpoints:
             {"item_type": str(outro.pk), "description": "duas abertas"},
         )
         assert response.status_code == 403
-        assert INELIGIBLE_MESSAGE in response.content.decode()
+        assert AMBIGUOUS_ADMISSION_MESSAGE in response.content.decode()
+        assert PendingItem.objects.count() == 0
+
+    def test_create_post_disambiguates_two_open_and_blocks_shadowed(
+        self, writer_client: Client
+    ) -> None:
+        patient = _make_patient("P_HTTP_W4C_DIS")
+        older = _make_admission(
+            patient, "ADM_HTTP_W4C_OLD", start="2026-04-15T08:00:00"
+        )
+        newer = _make_admission(
+            patient, "ADM_HTTP_W4C_NEW", start="2026-06-10T08:00:00"
+        )
+        _make_census_row("P_HTTP_W4C_DIS", data_internacao="10/06/2026")
+        outro = PendingItemType.objects.get(slug=OUTRO_SLUG)
+
+        shadowed_get = writer_client.get(
+            f"/admissions/{older.pk}/pending-items/"
+        )
+        assert shadowed_get.status_code == 200
+        assert NOT_CURRENT_MESSAGE in shadowed_get.content.decode()
+        assert 'name="description"' not in shadowed_get.content.decode()
+
+        shadowed_post = writer_client.post(
+            f"/admissions/{older.pk}/pending-items/",
+            {"item_type": str(outro.pk), "description": "sombreada"},
+        )
+        assert shadowed_post.status_code == 403
+        assert NOT_CURRENT_MESSAGE in shadowed_post.content.decode()
+        assert PendingItem.objects.count() == 0
+
+        current_post = writer_client.post(
+            f"/admissions/{newer.pk}/pending-items/",
+            {"item_type": str(outro.pk), "description": "atual"},
+        )
+        assert current_post.status_code == 302
+        item = PendingItem.objects.get()
+        assert item.admission_id == newer.pk
+
+    def test_create_post_blocked_with_same_day_open_admissions(
+        self, writer_client: Client
+    ) -> None:
+        patient = _make_patient("P_HTTP_W4C_SAME")
+        admission = _make_admission(
+            patient, "ADM_HTTP_W4C_S1", start="2026-06-10T08:00:00"
+        )
+        _make_admission(
+            patient, "ADM_HTTP_W4C_S2", start="2026-06-10T16:00:00"
+        )
+        _make_census_row("P_HTTP_W4C_SAME", data_internacao="10/06/2026")
+        outro = PendingItemType.objects.get(slug=OUTRO_SLUG)
+        response = writer_client.post(
+            f"/admissions/{admission.pk}/pending-items/",
+            {"item_type": str(outro.pk), "description": "gemeas"},
+        )
+        assert response.status_code == 403
+        assert AMBIGUOUS_ADMISSION_MESSAGE in response.content.decode()
         assert PendingItem.objects.count() == 0
 
     def test_edit_post_on_old_episode_is_blocked(

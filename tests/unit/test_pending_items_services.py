@@ -32,14 +32,26 @@ from apps.patients.admission_merge import (
 )
 from apps.patients.models import Admission, Patient
 from apps.pending_items import policy
-from apps.pending_items.eligibility import IneligibleAdmissionError
+from apps.pending_items.eligibility import (
+    REASON_ABSENT,
+    REASON_AMBIGUOUS,
+    REASON_NO_OPEN_ADMISSION,
+    REASON_NOT_CURRENT,
+    IneligibleAdmissionError,
+    check_write_eligibility,
+    reason_message,
+)
 from apps.pending_items.models import (
+    ABSENT_FROM_CENSUS_MESSAGE,
     ACTION_CREATED,
     ACTION_FINALIZED,
     ACTION_UPDATED,
+    AMBIGUOUS_ADMISSION_MESSAGE,
     CATEGORY_SLUG_OUTRAS_PENDENCIAS,
+    CLOSED_EPISODE_MESSAGE,
     GROUP_NAME,
-    INELIGIBLE_MESSAGE,
+    NO_OPEN_ADMISSION_MESSAGE,
+    NOT_CURRENT_MESSAGE,
     OUTRO_NAME,
     OUTRO_SLUG,
     PROFILE_SIMPLE,
@@ -114,6 +126,7 @@ def _make_census_row(
     setor: str = "CLINICA MEDICA",
     leito: str = "L01",
     captured_at: str = "2026-06-10T08:00:00",
+    data_internacao: str = "",
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
         captured_at=_dt(captured_at),
@@ -121,6 +134,7 @@ def _make_census_row(
         leito=leito,
         prontuario=prontuario,
         nome="PACIENTE SINTETICO",
+        data_internacao=data_internacao,
         bed_status=BedStatus.OCCUPIED,
     )
 
@@ -385,7 +399,7 @@ class TestCreateService:
                 description="sem censo",
                 author=writer,
             )
-        assert str(exc.value) == INELIGIBLE_MESSAGE
+        assert str(exc.value) == ABSENT_FROM_CENSUS_MESSAGE
         assert PendingItem.objects.count() == 0
 
     def test_conflicting_census_occupations_blocked(
@@ -402,7 +416,7 @@ class TestCreateService:
                 description="censo conflitante",
                 author=writer,
             )
-        assert str(exc.value) == INELIGIBLE_MESSAGE
+        assert str(exc.value) == AMBIGUOUS_ADMISSION_MESSAGE
 
     def test_equivalent_census_repetition_counts_once(
         self, db: object, writer: User
@@ -433,7 +447,79 @@ class TestCreateService:
                 description="duas abertas",
                 author=writer,
             )
-        assert str(exc.value) == INELIGIBLE_MESSAGE
+        assert str(exc.value) == AMBIGUOUS_ADMISSION_MESSAGE
+
+    def test_two_open_admissions_disambiguated_by_census_date(
+        self, db: object, writer: User
+    ) -> None:
+        patient = _make_patient("P_PEND_C9_DIS")
+        older = _make_admission(
+            patient, "ADM_PEND_C9_OLD", start="2026-04-15T08:00:00"
+        )
+        newer = _make_admission(
+            patient, "ADM_PEND_C9_NEW", start="2026-06-10T08:00:00"
+        )
+        _make_census_row("P_PEND_C9_DIS", data_internacao="10/06/2026")
+
+        item = create_pending_item(
+            admission=newer,
+            item_type=PendingItemType.objects.get(slug=OUTRO_SLUG),
+            description="na internacao atual",
+            author=writer,
+        )
+        assert item.admission_id == newer.pk
+
+        older_eligibility = check_write_eligibility(older)
+        assert older_eligibility.eligible is False
+        assert older_eligibility.reason == REASON_NOT_CURRENT
+        with pytest.raises(IneligibleAdmissionError) as exc:
+            create_pending_item(
+                admission=older,
+                item_type=PendingItemType.objects.get(slug=OUTRO_SLUG),
+                description="na sombreada",
+                author=writer,
+            )
+        assert str(exc.value) == NOT_CURRENT_MESSAGE
+        assert PendingItem.objects.count() == 1
+
+    def test_distinct_ineligible_reason_messages(
+        self, db: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        messages_by_reason = {
+            reason_message(REASON_ABSENT),
+            reason_message(REASON_NO_OPEN_ADMISSION),
+            reason_message(REASON_AMBIGUOUS),
+            reason_message(REASON_NOT_CURRENT),
+            CLOSED_EPISODE_MESSAGE,
+        }
+        assert len(messages_by_reason) == 5
+        assert reason_message(REASON_ABSENT) == ABSENT_FROM_CENSUS_MESSAGE
+        assert (
+            reason_message(REASON_NO_OPEN_ADMISSION)
+            == NO_OPEN_ADMISSION_MESSAGE
+        )
+        assert reason_message(REASON_AMBIGUOUS) == AMBIGUOUS_ADMISSION_MESSAGE
+
+        patient = _make_patient("P_PEND_NO_OPEN")
+        admission = _make_admission(patient, "ADM_PEND_NO_OPEN")
+        _make_census_row("P_PEND_NO_OPEN")
+        from apps.pending_items import eligibility
+        from apps.pending_items.queries import PatientCutDetail
+
+        monkeypatch.setattr(
+            eligibility,
+            "resolve_patient_detail",
+            lambda _key: PatientCutDetail(
+                has_photo=True,
+                cells={("CLINICA MEDICA", "L01")},
+                identity_rows=[(patient.pk, patient.name)],
+                open_ids=[],
+            ),
+        )
+        outcome = check_write_eligibility(admission)
+        assert outcome.eligible is False
+        assert outcome.reason == REASON_NO_OPEN_ADMISSION
+        assert reason_message(outcome.reason) == NO_OPEN_ADMISSION_MESSAGE
 
     def test_closed_admission_blocked(self, db: object, writer: User) -> None:
         patient = _make_patient("P_PEND_C10")
@@ -568,7 +654,7 @@ class TestUpdateService:
                 author=writer,
                 expected_version=1,
             )
-        assert str(exc.value) == INELIGIBLE_MESSAGE
+        assert str(exc.value) == ABSENT_FROM_CENSUS_MESSAGE
 
     def test_revision_failure_rolls_back_item_change(
         self, db: object, writer: User, monkeypatch: pytest.MonkeyPatch

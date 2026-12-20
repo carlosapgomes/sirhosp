@@ -26,6 +26,7 @@ from django.utils import timezone
 from apps.census.models import BedStatus, CensusSnapshot, PatientMovement
 from apps.patients.models import Admission, Patient
 from apps.pending_items.models import (
+    NOT_CURRENT_MESSAGE,
     OUTRO_SLUG,
     STATUS_ACTIVE,
     STATUS_CLOSED_UNRESOLVED,
@@ -74,6 +75,7 @@ def _make_census_row(
     leito: str = "L01",
     especialidade: str = "",
     captured_at: str = "2026-06-10T08:00:00",
+    data_internacao: str = "",
     tempo_internacao: int | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
@@ -83,6 +85,7 @@ def _make_census_row(
         prontuario=prontuario,
         nome="PACIENTE SINTETICO",
         especialidade=especialidade,
+        data_internacao=data_internacao,
         bed_status=BedStatus.OCCUPIED,
         tempo_internacao=tempo_internacao,
     )
@@ -347,6 +350,55 @@ class TestAggregateCut:
             assert "leitos conflitantes" not in content
             assert "duas abertas" not in content
             assert "valida" in content
+
+    def test_disambiguated_open_admission_enters_cut_and_edit_while_shadowed_blocks(
+        self, writer_client: Client
+    ) -> None:
+        patient = _make_patient("P_PORTAL_DISAMB")
+        older = _make_admission(
+            patient, "ADM_PORTAL_DIS_OLD", start="2026-04-15T08:00:00"
+        )
+        newer = _make_admission(
+            patient, "ADM_PORTAL_DIS_NEW", start="2026-06-10T08:00:00"
+        )
+        _make_census_row("P_PORTAL_DISAMB", data_internacao="10/06/2026")
+        old_item = _make_item(older, description="pendencia sombreada")
+        new_item = _make_item(newer, description="pendencia desambiguada")
+
+        for view in ("patients", "items"):
+            content = writer_client.get(
+                f"/pendencias/?view={view}"
+            ).content.decode()
+            assert "pendencia desambiguada" in content
+            assert "pendencia sombreada" not in content
+
+        outro = PendingItemType.objects.get(slug=OUTRO_SLUG)
+        ok_edit = writer_client.post(
+            f"/pendencias/{new_item.pk}/edit/",
+            {
+                "item_type": str(outro.pk),
+                "description": "editada desambiguada",
+                "expected_version": "1",
+                "next": "/pendencias/",
+            },
+        )
+        assert ok_edit.status_code == 302
+        new_item.refresh_from_db()
+        assert new_item.description == "editada desambiguada"
+
+        blocked_edit = writer_client.post(
+            f"/pendencias/{old_item.pk}/edit/",
+            {
+                "item_type": str(outro.pk),
+                "description": "tentativa sombreada",
+                "expected_version": "1",
+                "next": "/pendencias/",
+            },
+        )
+        assert blocked_edit.status_code == 403
+        assert NOT_CURRENT_MESSAGE in blocked_edit.content.decode()
+        old_item.refresh_from_db()
+        assert old_item.description == "pendencia sombreada"
 
     def test_equivalent_repetition_enters_once(
         self, writer_client: Client

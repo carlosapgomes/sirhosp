@@ -14,7 +14,7 @@ timestamps are rewritten deterministically after creation.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -40,18 +40,26 @@ from apps.pending_items.models import (
     PendingItemType,
 )
 from apps.pending_items.queries import (
+    CUT_ABSENT,
+    CUT_AMBIGUOUS_IDENTITY,
+    CUT_AMBIGUOUS_OCCUPATION,
+    CUT_MULTIPLE_OPEN,
+    CUT_NO_OPEN_ADMISSION,
+    CUT_OK,
     FIRST_UNIT_UNKNOWN,
     AggregateFilters,
     aggregate_options,
     apply_aggregate_filters,
     apply_time_bounds,
     base_current_items,
+    classify_patient,
     group_by_patient,
     hospital_indicators,
     open_duration,
     parse_aggregate_filters,
     resolve_current_cut,
     resolve_first_units,
+    resolve_patient_detail,
     resolve_specialty,
     sort_aggregate_items,
     sort_patient_groups,
@@ -100,6 +108,7 @@ def _make_census_row(
     leito: str = "L01",
     especialidade: str = "",
     captured_at: str = "2026-06-10T08:00:00",
+    data_internacao: str = "",
     tempo_internacao: int | None = None,
 ) -> CensusSnapshot:
     return CensusSnapshot.objects.create(
@@ -109,6 +118,7 @@ def _make_census_row(
         prontuario=prontuario,
         nome="PACIENTE SINTETICO",
         especialidade=especialidade,
+        data_internacao=data_internacao,
         bed_status=BedStatus.OCCUPIED,
         tempo_internacao=tempo_internacao,
     )
@@ -327,6 +337,174 @@ class TestResolveCurrentCut:
         _make_census_row("P_Q_CUT9")
         _make_item(canonical, description="unificada fechada")
         assert resolve_current_cut().occupations == {}
+
+    def test_two_open_admissions_disambiguated_by_unique_census_date(
+        self, db: object
+    ) -> None:
+        patient = _make_patient("P_Q_DISAMB1")
+        older = _make_admission(
+            patient, "ADM_Q_DISAMB1_OLD", start="2026-04-15T08:00:00"
+        )
+        newer = _make_admission(
+            patient, "ADM_Q_DISAMB1_NEW", start="2026-06-10T08:00:00"
+        )
+        _make_census_row("P_Q_DISAMB1", data_internacao="10/06/2026")
+        _make_item(older, description="antiga sombreada")
+        _make_item(newer, description="atual desambiguada")
+        cut = resolve_current_cut()
+        assert list(cut.occupations) == [newer.pk]
+        assert _filtered_descriptions() == ["atual desambiguada"]
+
+    def test_disambiguation_uses_america_bahia_local_date(
+        self, db: object
+    ) -> None:
+        utc = ZoneInfo("UTC")
+        patient = _make_patient("P_Q_DISAMB_TZ")
+        _make_admission(
+            patient, "ADM_Q_DISAMB_TZ_OLD", start="2026-04-15T08:00:00"
+        )
+        # 2026-06-10T01:30:00Z is 2026-06-09T22:30:00 in America/Bahia.
+        newer = Admission.objects.create(
+            patient=patient,
+            source_system="tasy",
+            source_admission_key="ADM_Q_DISAMB_TZ_NEW",
+            admission_date=datetime(2026, 6, 10, 1, 30, tzinfo=utc),
+        )
+        _make_census_row("P_Q_DISAMB_TZ", data_internacao="09/06/2026")
+        _make_item(newer, description="fuso bahia")
+        cut = resolve_current_cut()
+        assert list(cut.occupations) == [newer.pk]
+
+    def test_disambiguation_fails_closed_on_same_day_malformed_or_conflict(
+        self, db: object
+    ) -> None:
+        p_same = _make_patient("P_Q_DISAMB_SAME")
+        _make_admission(p_same, "ADM_SAME_A", start="2026-06-10T08:00:00")
+        _make_admission(p_same, "ADM_SAME_B", start="2026-06-10T18:00:00")
+        _make_census_row("P_Q_DISAMB_SAME", data_internacao="10/06/2026")
+
+        p_bad = _make_patient("P_Q_DISAMB_BAD")
+        _make_admission(p_bad, "ADM_BAD_A", start="2026-04-15T08:00:00")
+        _make_admission(p_bad, "ADM_BAD_B", start="2026-06-10T08:00:00")
+        _make_census_row("P_Q_DISAMB_BAD", data_internacao="2026-06-10")
+
+        p_conf = _make_patient("P_Q_DISAMB_CONF")
+        _make_admission(p_conf, "ADM_CONF_A", start="2026-04-15T08:00:00")
+        _make_admission(p_conf, "ADM_CONF_B", start="2026-06-10T08:00:00")
+        _make_census_row("P_Q_DISAMB_CONF", data_internacao="15/04/2026")
+        _make_census_row("P_Q_DISAMB_CONF", data_internacao="10/06/2026")
+
+        p_dup_ok = _make_patient("P_Q_DISAMB_DUP_OK")
+        _make_admission(p_dup_ok, "ADM_DUP_OK_A", start="2026-04-15T08:00:00")
+        dup_ok_new = _make_admission(
+            p_dup_ok, "ADM_DUP_OK_B", start="2026-06-10T08:00:00"
+        )
+        _make_census_row("P_Q_DISAMB_DUP_OK", data_internacao="10/06/2026")
+        _make_census_row("P_Q_DISAMB_DUP_OK", data_internacao="10/06/2026")
+
+        cut = resolve_current_cut()
+        assert list(cut.occupations) == [dup_ok_new.pk]
+
+    def test_resolve_patient_detail_populates_dates_and_conflicts(
+        self, db: object
+    ) -> None:
+        patient = _make_patient("P_Q_DETAIL")
+        older = _make_admission(
+            patient, "ADM_DETAIL_A", start="2026-04-15T08:00:00"
+        )
+        newer = _make_admission(
+            patient, "ADM_DETAIL_B", start="2026-06-10T08:00:00"
+        )
+        _make_census_row("P_Q_DETAIL", data_internacao="10/06/2026")
+        detail = resolve_patient_detail("P_Q_DETAIL")
+        assert detail.census_admission_date == date(2026, 6, 10)
+        assert detail.open_admission_dates == {
+            older.pk: date(2026, 4, 15),
+            newer.pk: date(2026, 6, 10),
+        }
+
+        _make_census_row("P_Q_DETAIL", data_internacao="")
+        conflicting = resolve_patient_detail("P_Q_DETAIL")
+        assert conflicting.census_admission_date is None
+
+
+class TestClassifyPatient:
+    def test_no_open_admission_returns_cut_no_open_admission(self) -> None:
+        outcome = classify_patient(
+            cells={("UTI", "U01")},
+            identity_rows=[(10, "PACIENTE SINTETICO")],
+            open_ids=[],
+        )
+        assert outcome.status == CUT_NO_OPEN_ADMISSION
+        assert outcome.patient_id == 10
+        assert outcome.open_admission_id is None
+        assert outcome.occupation is None
+
+    def test_legacy_multiple_open_without_dates_fails_closed(self) -> None:
+        outcome = classify_patient(
+            cells={("UTI", "U01")},
+            identity_rows=[(10, "PACIENTE SINTETICO")],
+            open_ids=[1, 2],
+        )
+        assert outcome.status == CUT_MULTIPLE_OPEN
+        assert outcome.patient_id == 10
+        assert outcome.open_admission_id is None
+
+    def test_multiple_open_disambiguates_unique_date_match(self) -> None:
+        outcome = classify_patient(
+            cells={("UTI", "U01")},
+            identity_rows=[(10, "PACIENTE SINTETICO")],
+            open_ids=[1, 2],
+            census_admission_date=date(2026, 6, 10),
+            open_admission_dates={
+                1: date(2026, 4, 15),
+                2: date(2026, 6, 10),
+            },
+        )
+        assert outcome.status == CUT_OK
+        assert outcome.patient_id == 10
+        assert outcome.open_admission_id == 2
+        assert outcome.occupation == ("UTI", "U01")
+
+    def test_multiple_open_fails_closed_on_zero_or_two_matches(self) -> None:
+        zero_match = classify_patient(
+            cells={("UTI", "U01")},
+            identity_rows=[(10, "PACIENTE SINTETICO")],
+            open_ids=[1, 2],
+            census_admission_date=date(2026, 6, 11),
+            open_admission_dates={
+                1: date(2026, 4, 15),
+                2: date(2026, 6, 10),
+            },
+        )
+        assert zero_match.status == CUT_MULTIPLE_OPEN
+
+        two_matches = classify_patient(
+            cells={("UTI", "U01")},
+            identity_rows=[(10, "PACIENTE SINTETICO")],
+            open_ids=[1, 2],
+            census_admission_date=date(2026, 6, 10),
+            open_admission_dates={
+                1: date(2026, 6, 10),
+                2: date(2026, 6, 10),
+            },
+        )
+        assert two_matches.status == CUT_MULTIPLE_OPEN
+
+        null_census = classify_patient(
+            cells={("UTI", "U01")},
+            identity_rows=[(10, "PACIENTE SINTETICO")],
+            open_ids=[1, 2],
+            census_admission_date=None,
+            open_admission_dates={
+                1: date(2026, 4, 15),
+                2: date(2026, 6, 10),
+            },
+        )
+        assert null_census.status == CUT_MULTIPLE_OPEN
+        assert CUT_ABSENT == "absent"
+        assert CUT_AMBIGUOUS_IDENTITY == "ambiguous_identity"
+        assert CUT_AMBIGUOUS_OCCUPATION == "ambiguous_occupation"
 
 
 @pytest.mark.django_db
