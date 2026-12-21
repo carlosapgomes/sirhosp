@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
-from django.db.models import Max
+from django.db.models import Max, Min, Q
 from django.utils import timezone
 
 from apps.census.models import PatientMovement
@@ -47,6 +47,9 @@ from apps.patients.models import Admission, Patient
 CODE_RECENT_ENCOUNTER_WITHOUT_ADMISSION = (
     "recent_encounter_without_admission"
 )
+CODE_CENSUS_WITHOUT_ADMISSION_OVERDUE = (
+    "census_without_admission_overdue"
+)
 CODE_NEWBORN_WAITING_REGISTRATION = "newborn_waiting_registration"
 CODE_POSSIBLE_NEWBORN_COMPANION = "possible_newborn_companion"
 CODE_RECENT_ADMISSION_AWAITING_FIRST_EVOLUTION = (
@@ -58,6 +61,7 @@ CODE_MIRROR_STALE_ADMISSION = "mirror_stale_admission"
 ALL_FINDING_CODES = frozenset(
     {
         CODE_RECENT_ENCOUNTER_WITHOUT_ADMISSION,
+        CODE_CENSUS_WITHOUT_ADMISSION_OVERDUE,
         CODE_NEWBORN_WAITING_REGISTRATION,
         CODE_POSSIBLE_NEWBORN_COMPANION,
         CODE_RECENT_ADMISSION_AWAITING_FIRST_EVOLUTION,
@@ -76,6 +80,11 @@ _FINDING_SPECS: dict[str, tuple[str, str, bool]] = {
         "Atendimento recente sem internação",
         SEVERITY_INFO,
         False,
+    ),
+    CODE_CENSUS_WITHOUT_ADMISSION_OVERDUE: (
+        "Presença no censo sem internação há mais de 48h",
+        SEVERITY_WARNING,
+        True,
     ),
     CODE_NEWBORN_WAITING_REGISTRATION: (
         "RN aguardando registro",
@@ -207,13 +216,18 @@ def classify_patient_finding(
     active_admission_date: datetime | None = None,
     active_admission_last_event_at: datetime | None = None,
     latest_movement_at: datetime | None = None,
+    latest_discharge_at: datetime | None = None,
+    active_census_since: datetime | None = None,
 ) -> PatientFlowFinding | None:
     """Return the single primary finding for one patient, or ``None``.
 
     Priority (D5, R2):
-    1. recent-encounter outcome newer than any Admission;
+    1. recent-encounter outcome <= 48h newer than any Admission;
     2. newborn 0–4 days without an active Admission;
     3. newborn 5–28 days without an active Admission in Obstetrícia 3A;
+    3b. non-newborn without an active Admission whose encounter outcome
+       expired (> 48h) or whose active census presence exceeds 48h
+       without a discharge in the previous 48h;
     4. active Admission < 48h without any event;
     5. active Admission >= 48h with no event in the previous 48h, split
        by movement recency: a sector entry within the last 48h means the
@@ -222,14 +236,26 @@ def classify_patient_finding(
        suspicion stands.
 
     A missing or future DOB never classifies a newborn; a missing or
-    future movement timestamp is treated as absent (fail-closed); a
-    sector alone never classifies; the residual suspicion never asserts
-    a discharge. ``now`` must be timezone-aware.
+    future outcome/movement/census-start timestamp fails closed (treated
+    as absent); a future discharge timestamp fails closed (does not
+    suppress overdue); a sector alone never classifies; the residual
+    suspicion never asserts a discharge. ``now`` must be timezone-aware.
     """
-    # Rule 1: the outcome holds until a posterior Admission appears.
-    if latest_outcome_at is not None and (
-        latest_admission_created_at is None
-        or latest_outcome_at >= latest_admission_created_at
+    valid_outcome_at = (
+        latest_outcome_at
+        if latest_outcome_at is not None
+        and latest_outcome_at <= now
+        and (
+            latest_admission_created_at is None
+            or latest_outcome_at >= latest_admission_created_at
+        )
+        else None
+    )
+
+    # Rule 1: the recent-encounter outcome holds for 48h unless superseded.
+    if (
+        valid_outcome_at is not None
+        and now - valid_outcome_at <= _EVENT_WINDOW
     ):
         return _finding(CODE_RECENT_ENCOUNTER_WITHOUT_ADMISSION)
 
@@ -249,6 +275,25 @@ def classify_patient_finding(
             and _is_obstetric_3a(sector, sector_code)
         ):
             return _finding(CODE_POSSIBLE_NEWBORN_COMPANION)
+
+    # Rule 3b: overdue census presence without an active Admission.
+    if not has_active_admission:
+        expired_outcome = (
+            valid_outcome_at is not None
+            and now - valid_outcome_at > _EVENT_WINDOW
+        )
+        sustained_presence = (
+            active_census_since is not None
+            and active_census_since <= now
+            and now - active_census_since > _EVENT_WINDOW
+            and (
+                latest_discharge_at is None
+                or latest_discharge_at > now
+                or now - latest_discharge_at > _EVENT_WINDOW
+            )
+        )
+        if expired_outcome or sustained_presence:
+            return _finding(CODE_CENSUS_WITHOUT_ADMISSION_OVERDUE)
 
     # Rules 4–5 require an active Admission with a known start.
     if has_active_admission and active_admission_date is not None:
@@ -310,8 +355,9 @@ def build_patient_flow_findings(
             )
         )
 
-    # Query 2: all cohort admissions (latest creation and latest active).
+    # Query 2: all cohort admissions (latest creation, discharge, and active).
     latest_created_at: dict[int, datetime] = {}
+    latest_discharge_at: dict[int, datetime] = {}
     active_by_patient: dict[int, dict[str, Any]] = {}
     if patient_ids:
         for adm_row in (
@@ -331,7 +377,13 @@ def build_patient_flow_findings(
                 or created > latest_created_at[adm_pid]
             ):
                 latest_created_at[adm_pid] = created
-            if adm_row["discharge_date"] is None:
+            discharge = adm_row["discharge_date"]
+            if discharge is not None and (
+                adm_pid not in latest_discharge_at
+                or discharge > latest_discharge_at[adm_pid]
+            ):
+                latest_discharge_at[adm_pid] = discharge
+            if discharge is None:
                 recency_key = (
                     adm_row["admission_date"] or created,
                     adm_row["pk"],
@@ -375,15 +427,24 @@ def build_patient_flow_findings(
         if record and record not in outcome_at:
             outcome_at[record] = stage_row["started_at"]
 
-    # Query 5: latest sector entry per cohort patient (movement ledger).
+    # Query 5: latest sector entry and earliest active entry per cohort patient.
     movement_at: dict[int, datetime] = {}
+    active_census_since: dict[int, datetime | None] = {}
     if patient_ids:
         for mov_row in (
             PatientMovement.objects.filter(patient_id__in=patient_ids)
             .values("patient_id")
-            .annotate(last=Max("first_seen_at"))
+            .annotate(
+                last=Max("first_seen_at"),
+                active_since=Min(
+                    "first_seen_at", filter=Q(discharge_type="")
+                ),
+            )
         ):
             movement_at[mov_row["patient_id"]] = mov_row["last"]
+            active_census_since[mov_row["patient_id"]] = mov_row[
+                "active_since"
+            ]
 
     findings: dict[str, PatientFlowFinding] = {}
     for pront, item in unique.items():
@@ -407,6 +468,12 @@ def build_patient_flow_findings(
             ),
             latest_movement_at=(
                 movement_at.get(pid) if pid is not None else None
+            ),
+            latest_discharge_at=(
+                latest_discharge_at.get(pid) if pid is not None else None
+            ),
+            active_census_since=(
+                active_census_since.get(pid) if pid is not None else None
             ),
         )
         if finding is not None:

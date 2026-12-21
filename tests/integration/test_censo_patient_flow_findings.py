@@ -50,8 +50,17 @@ R_NEWBORN = "newborn_waiting_registration"
 R_COMPANION = "possible_newborn_companion"
 R_FIRST_EVOLUTION = "recent_admission_awaiting_first_evolution"
 R_RESIDUAL = "suspected_legacy_residual"
+R_OVERDUE = "census_without_admission_overdue"
 R_MIRROR = "mirror_stale_admission"
-ALL_CODES = {R_RECENT, R_NEWBORN, R_COMPANION, R_FIRST_EVOLUTION, R_RESIDUAL, R_MIRROR}
+ALL_CODES = {
+    R_RECENT,
+    R_OVERDUE,
+    R_NEWBORN,
+    R_COMPANION,
+    R_FIRST_EVOLUTION,
+    R_RESIDUAL,
+    R_MIRROR,
+}
 
 # Obstetric 3A source-sector identity used by rule 3.
 SECTOR_3A = "3 6 - 3A - OBSTETRÍCIA CLÍNICA - HGRS"
@@ -71,6 +80,11 @@ EXPECTED = {
     ),
     R_RESIDUAL: (
         "Suspeita de paciente residual",
+        "warning",
+        True,
+    ),
+    R_OVERDUE: (
+        "Presença no censo sem internação há mais de 48h",
         "warning",
         True,
     ),
@@ -262,6 +276,9 @@ class TestClosedCodesContract:
             R_RESIDUAL: dict(
                 active_admission_date=NOW - timedelta(hours=72),
                 has_active_admission=True,
+            ),
+            R_OVERDUE: dict(
+                latest_outcome_at=NOW - timedelta(hours=72),
             ),
         }
         for code, kwargs in scenarios.items():
@@ -1254,3 +1271,125 @@ class TestCensoFindingFilter:
         assert export.status_code == 200
         assert _xlsx_header_row(export.content) == XLSX_HEADERS
         assert _xlsx_registros(export.content) == []
+
+
+# ── HCAF-S1: census-without-admission overdue bulk & budget ──────────
+
+
+@pytest.mark.django_db
+class TestCensusWithoutAdmissionOverdueBulk:
+    def test_expired_outcome_escalates_in_bulk_and_censo_surface(
+        self, admin_client
+    ):
+        now = timezone.now()
+        pront = "HCAF001"
+        make_census_row(pront, captured_at=now)
+        make_recent_outcome(pront, started_at=now - timedelta(hours=72))
+
+        findings = build_patient_flow_findings(
+            [make_input(pront)], now=now
+        )
+        assert findings[pront].code == R_OVERDUE
+        assert findings[pront].severity == "warning"
+        assert findings[pront].requires_manual_review is True
+
+        resp = admin_client.get(reverse("services_portal:censo"))
+        content = resp.content.decode()
+        assert resp.status_code == 200
+        assert content.count(EXPECTED[R_OVERDUE][0]) >= 2
+        assert MANUAL_REVIEW_MARK in content
+
+    def test_sustained_active_movement_with_old_discharge_is_overdue(self):
+        now = timezone.now()
+        pront = "HCAF002"
+        patient = make_patient(pront)
+        make_census_row(pront, captured_at=now)
+        make_active_admission(
+            patient,
+            admission_date=now - timedelta(days=10),
+            created_at=now - timedelta(days=10),
+            discharge_date=now - timedelta(days=5),
+        )
+        make_movement(patient, first_seen_at=now - timedelta(hours=72))
+
+        findings = build_patient_flow_findings(
+            [make_input(pront, patient_id=patient.pk)], now=now
+        )
+        assert findings[pront].code == R_OVERDUE
+
+    def test_sustained_active_movement_with_recent_discharge_suppressed(self):
+        now = timezone.now()
+        pront = "HCAF003"
+        patient = make_patient(pront)
+        make_census_row(pront, captured_at=now)
+        make_active_admission(
+            patient,
+            admission_date=now - timedelta(days=5),
+            created_at=now - timedelta(days=5),
+            discharge_date=now - timedelta(hours=12),
+        )
+        make_movement(patient, first_seen_at=now - timedelta(hours=72))
+
+        findings = build_patient_flow_findings(
+            [make_input(pront, patient_id=patient.pk)], now=now
+        )
+        assert findings == {}
+
+    def test_closed_movement_does_not_count_as_active_census_since(self):
+        now = timezone.now()
+        pront = "HCAF004"
+        patient = make_patient(pront)
+        make_census_row(pront, captured_at=now)
+        PatientMovement.objects.create(
+            patient=patient,
+            movement_date=timezone.localtime(now - timedelta(hours=72)).date(),
+            sector=SECTOR_OTHER,
+            first_seen_at=now - timedelta(hours=72),
+            last_seen_at=now - timedelta(hours=60),
+            discharge_type="Alta médica",
+        )
+        make_movement(patient, first_seen_at=now - timedelta(hours=12))
+
+        findings = build_patient_flow_findings(
+            [make_input(pront, patient_id=patient.pk)], now=now
+        )
+        assert findings == {}
+
+    def test_bulk_budget_stays_within_five_queries_with_overdue_signals(
+        self, django_assert_num_queries
+    ):
+        now = timezone.now()
+        p1 = make_patient("HCAF011")
+        make_census_row("HCAF011", captured_at=now)
+        make_active_admission(
+            p1,
+            admission_date=now - timedelta(days=10),
+            created_at=now - timedelta(days=10),
+            discharge_date=now - timedelta(days=5),
+        )
+        make_movement(p1, first_seen_at=now - timedelta(hours=72))
+
+        p2 = make_patient("HCAF012")
+        make_census_row("HCAF012", captured_at=now)
+        make_recent_outcome("HCAF012", started_at=now - timedelta(hours=72))
+
+        p3 = make_patient("HCAF013")
+        make_census_row("HCAF013", captured_at=now)
+        adm3 = make_active_admission(
+            p3,
+            admission_date=now - timedelta(hours=72),
+            created_at=now - timedelta(hours=72),
+        )
+        make_event(adm3, happened_at=now - timedelta(hours=60), key="evt-hcaf013")
+
+        inputs = [
+            make_input("HCAF011", patient_id=p1.pk),
+            make_input("HCAF012", patient_id=p2.pk),
+            make_input("HCAF013", patient_id=p3.pk),
+        ]
+        with django_assert_num_queries(5):
+            findings = build_patient_flow_findings(inputs, now=now)
+
+        assert findings["HCAF011"].code == R_OVERDUE
+        assert findings["HCAF012"].code == R_OVERDUE
+        assert findings["HCAF013"].code == R_RESIDUAL

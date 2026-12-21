@@ -45,8 +45,10 @@ LABEL_NEWBORN = "RN aguardando registro"
 LABEL_COMPANION = "Possível RN acompanhante"
 LABEL_FIRST_EVOLUTION = "Internação recente aguardando 1ª evolução"
 LABEL_RESIDUAL = "Suspeita de paciente residual"
+LABEL_OVERDUE = "Presença no censo sem internação há mais de 48h"
 ALL_LABELS = (
     LABEL_RECENT,
+    LABEL_OVERDUE,
     LABEL_NEWBORN,
     LABEL_COMPANION,
     LABEL_FIRST_EVOLUTION,
@@ -682,3 +684,27 @@ class TestCharacterization:
         )
         assert admissions_page.status_code == 200
         assert admissions_page.context["selected_admission"] is not None
+
+
+@pytest.mark.django_db
+class TestOverdueWithoutAdmissionSurfaces:
+    def test_overdue_finding_renders_across_censo_beds_and_admissions(
+        self, admin_client
+    ):
+        now = timezone.now()
+        patient = make_patient("49909")
+        make_legacy_census_row(patient.patient_source_key, captured_at=now)
+        make_recent_outcome(
+            patient.patient_source_key, started_at=now - timedelta(hours=72)
+        )
+
+        censo = admin_client.get(reverse("services_portal:censo"))
+        beds = _render_beds(admin_client)
+        admissions = admin_client.get(
+            reverse("patients:admission_list", args=[patient.pk])
+        )
+        for response in (censo, beds, admissions):
+            assert response.status_code == 200
+            content = response.content.decode()
+            assert LABEL_OVERDUE in content
+            assert MANUAL_REVIEW_MARK in content.lower()
