@@ -563,3 +563,199 @@ class PatientIdentifierHistory(models.Model):
             f"{self.identifier_type}: "
             f"{self.old_value} -> {self.new_value}"
         )
+
+
+class PatientSourceAlias(models.Model):
+    """Historical external patient key observed for one canonical Patient.
+
+    When the source system unifies or reissues a patient's ``prontuario``,
+    superseded keys are preserved here so lookups across reconciliation,
+    search, and ingestion resolve to the canonical ``Patient`` without
+    re-creating duplicate records.
+    """
+
+    patient = models.ForeignKey(
+        Patient,
+        on_delete=models.CASCADE,
+        related_name="source_aliases",
+    )
+    source_system = models.CharField(max_length=100, default="tasy")
+    alias_key = models.CharField(max_length=255)
+    first_seen_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source_system", "alias_key"],
+                name="uq_patient_source_alias_key",
+            ),
+        ]
+        ordering = ["-first_seen_at"]
+
+    def __str__(self) -> str:
+        return f"{self.source_system}:{self.alias_key} -> #{self.patient_id}"
+
+
+class PatientMergeOperation(models.Model):
+    """Append-only structural audit of one patient consolidation.
+
+    Payloads carry only structural identifiers, moved PK lists, field-name
+    diffs, and structural hashes required for atomic rollback — never patient
+    names, record keys, CPFs, CNS, dates of birth, or clinical text.
+    """
+
+    class TriggerKind(models.TextChoices):
+        AUTO_GOLD = "auto_gold", "Auto (Gold)"
+        AUTO_SILVER = "auto_silver", "Auto (Silver)"
+        MANUAL_CLI = "manual_cli", "Manual CLI"
+        MANUAL_ADMIN = "manual_admin", "Manual Admin"
+
+    operation_uuid = models.UUIDField(
+        default=uuid.uuid4,
+        editable=False,
+        unique=True,
+    )
+    keep_patient_id = models.BigIntegerField(
+        help_text="Surviving (canonical) Patient primary key.",
+    )
+    merged_patient_id = models.BigIntegerField(
+        help_text="Superseded Patient primary key deleted after transfer.",
+    )
+    source_system = models.CharField(max_length=100, default="tasy")
+    trigger_kind = models.CharField(
+        max_length=32,
+        choices=TriggerKind.choices,
+        default=TriggerKind.MANUAL_CLI,
+    )
+    evidence_tier = models.CharField(max_length=32, blank=True, default="")
+    before_state = models.JSONField(default=dict)
+    relation_manifest = models.JSONField(default=dict)
+    rolled_back_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["keep_patient_id"],
+                name="ix_pat_merge_op_keep",
+            ),
+            models.Index(
+                fields=["merged_patient_id"],
+                name="ix_pat_merge_op_merged",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(keep_patient_id=F("merged_patient_id")),
+                name="ck_pat_merge_op_distinct_patients",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return (
+            f"PatientMergeOperation {self.operation_uuid} "
+            f"#{self.merged_patient_id} -> #{self.keep_patient_id}"
+        )
+
+
+RECORD_CHANGE_CASE_STATUSES = (
+    "pending_confirmation",
+    "auto_merged",
+    "manual_review_required",
+    "conflict",
+    "dismissed",
+)
+
+
+class PatientRecordChangeCase(models.Model):
+    """Two-stage tracking case for a suspected source record-key change."""
+
+    class Status(models.TextChoices):
+        PENDING_CONFIRMATION = "pending_confirmation", "Pending confirmation"
+        AUTO_MERGED = "auto_merged", "Auto merged"
+        MANUAL_REVIEW_REQUIRED = (
+            "manual_review_required",
+            "Manual review required",
+        )
+        CONFLICT = "conflict", "Conflict"
+        DISMISSED = "dismissed", "Dismissed"
+
+    class EvidenceTier(models.TextChoices):
+        GOLD = "gold", "Gold"
+        SILVER = "silver", "Silver"
+
+    source_system = models.CharField(max_length=100, default="tasy")
+    old_patient = models.ForeignKey(
+        Patient,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="record_change_cases_as_old",
+    )
+    new_patient = models.ForeignKey(
+        Patient,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="record_change_cases_as_new",
+    )
+    old_source_key = models.CharField(max_length=255)
+    new_source_key = models.CharField(max_length=255)
+    ward = models.CharField(max_length=100, blank=True, default="")
+    bed = models.CharField(max_length=50, blank=True, default="")
+    census_admission_date = models.DateField(null=True, blank=True)
+    detected_run = models.ForeignKey(
+        "ingestion.IngestionRun",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="detected_record_change_cases",
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=Status.choices,
+        default=Status.PENDING_CONFIRMATION,
+    )
+    evidence_tier = models.CharField(
+        max_length=32,
+        choices=EvidenceTier.choices,
+        blank=True,
+        default="",
+    )
+    merge_operation = models.ForeignKey(
+        PatientMergeOperation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="record_change_cases",
+    )
+    resolution_notes = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Structural resolution code only; never PHI/PII.",
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source_system", "old_source_key", "new_source_key"],
+                condition=Q(resolved_at__isnull=True),
+                name="uq_open_record_change_case",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=RECORD_CHANGE_CASE_STATUSES),
+                name="ck_record_change_case_status",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return (
+            f"PatientRecordChangeCase #{self.pk} "
+            f"[{self.status}] {self.old_source_key} -> {self.new_source_key}"
+        )

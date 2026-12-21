@@ -13,6 +13,7 @@ from apps.ingestion.services import (
     queue_demographics_only_run,
 )
 from apps.patients.models import Admission, Patient
+from apps.patients.services import resolve_patient_by_source_key
 
 if TYPE_CHECKING:
     from apps.discharges.models import DischargeRecord
@@ -53,10 +54,10 @@ def process_discharges(
         if not prontuario:
             continue
 
-        patient = Patient.objects.filter(
+        patient = resolve_patient_by_source_key(
+            prontuario,
             source_system="tasy",
-            patient_source_key=prontuario,
-        ).first()
+        )
 
         if patient is None:
             patient_not_found += 1

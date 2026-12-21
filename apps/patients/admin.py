@@ -8,15 +8,19 @@ decision 10 — audit is retained indefinitely and never mutated).
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from django.contrib import admin, messages
 from django.utils import timezone
 
+from apps.census.models import CensusSnapshot
 from apps.patients.models import (
     Admission,
     AdmissionMergeOperation,
     Patient,
+    PatientMergeOperation,
+    PatientRecordChangeCase,
+    PatientSourceAlias,
     ReconciliationEvent,
     StaleAdmissionCase,
 )
@@ -207,16 +211,119 @@ class StaleAdmissionCaseAdmin(admin.ModelAdmin):
         return False
 
 
+@admin.register(PatientSourceAlias)
+class PatientSourceAliasAdmin(admin.ModelAdmin):
+    list_display = ["source_system", "alias_key", "patient", "first_seen_at"]
+    search_fields = [
+        "alias_key",
+        "patient__patient_source_key",
+        "patient__name",
+    ]
+    list_filter = ["source_system"]
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return False
+
+    def has_delete_permission(self, request, obj=None) -> bool:
+        return False
+
+
+@admin.register(PatientMergeOperation)
+class PatientMergeOperationAdmin(admin.ModelAdmin):
+    """Read-only exposure of structural-only patient merge audits."""
+
+    list_display = [
+        "operation_uuid",
+        "keep_patient_id",
+        "merged_patient_id",
+        "trigger_kind",
+        "evidence_tier",
+        "rolled_back_at",
+        "created_at",
+    ]
+    list_filter = ["trigger_kind", "evidence_tier"]
+    search_fields = ["operation_uuid", "keep_patient_id", "merged_patient_id"]
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return False
+
+    def has_delete_permission(self, request, obj=None) -> bool:
+        return False
+
+
+@admin.register(PatientRecordChangeCase)
+class PatientRecordChangeCaseAdmin(admin.ModelAdmin):
+    """Read-only exposure of two-stage record-change continuity cases."""
+
+    list_display = [
+        "pk",
+        "old_source_key",
+        "new_source_key",
+        "status",
+        "evidence_tier",
+        "ward",
+        "bed",
+        "resolved_at",
+        "created_at",
+    ]
+    list_filter = ["status", "evidence_tier", "source_system"]
+    search_fields = ["old_source_key", "new_source_key"]
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return False
+
+    def has_delete_permission(self, request, obj=None) -> bool:
+        return False
+
+
+def _patient_keep_priority_key(
+    patient: Patient,
+    occupied_in_latest_census: set[str],
+) -> tuple[int, int, datetime, int]:
+    """Rank selected patients by active census and most-recent admission."""
+    in_census = 1 if patient.patient_source_key in occupied_in_latest_census else 0
+    open_adm = (
+        Admission.objects.filter(patient=patient, discharge_date__isnull=True)
+        .order_by("-admission_date", "-pk")
+        .first()
+    )
+    latest_adm = open_adm or (
+        Admission.objects.filter(patient=patient)
+        .order_by("-admission_date", "-pk")
+        .first()
+    )
+    has_open = 1 if open_adm is not None else 0
+    latest_date = (
+        latest_adm.admission_date
+        if latest_adm is not None and latest_adm.admission_date is not None
+        else datetime.min.replace(tzinfo=UTC)
+    )
+    latest_pk = latest_adm.pk if latest_adm is not None else 0
+    return (in_census, has_open, latest_date, latest_pk)
+
+
 @admin.register(Patient)
 class PatientAdmin(admin.ModelAdmin):
     list_display = ["name", "patient_source_key", "date_of_birth", "gender"]
-    search_fields = ["name", "patient_source_key"]
+    search_fields = ["name", "patient_source_key", "source_aliases__alias_key"]
     ordering = ["name"]
     actions = ["merge_selected_patients"]
 
-    @admin.action(description="Merge selected patients (keep lowest ID)")
+    @admin.action(
+        description="Merge selected patients (keep active/most-recent admission)"
+    )
     def merge_selected_patients(self, request, queryset):
-        if queryset.count() < 2:
+        selected = list(queryset)
+        if len(selected) < 2:
             self.message_user(
                 request,
                 "Select at least 2 patients to merge.",
@@ -224,15 +331,48 @@ class PatientAdmin(admin.ModelAdmin):
             )
             return
 
-        # Sort by ID ascending — keep the lowest
-        sorted_patients = list(queryset.order_by("pk"))
-        keep = sorted_patients[0]
-        to_merge = sorted_patients[1:]
+        latest_captured = (
+            CensusSnapshot.objects.order_by("-captured_at")
+            .values_list("captured_at", flat=True)
+            .first()
+        )
+        occupied_keys: set[str] = set()
+        if latest_captured is not None:
+            occupied_keys = set(
+                CensusSnapshot.objects.filter(
+                    captured_at=latest_captured,
+                    bed_status="occupied",
+                ).values_list("prontuario", flat=True)
+            )
+
+        ranked = sorted(
+            selected,
+            key=lambda p: _patient_keep_priority_key(p, occupied_keys),
+            reverse=True,
+        )
+        top_score = _patient_keep_priority_key(ranked[0], occupied_keys)
+        second_score = _patient_keep_priority_key(ranked[1], occupied_keys)
+        if top_score == second_score:
+            self.message_user(
+                request,
+                "Ambiguous selection: cannot determine surviving patient from "
+                "active census or admissions. Use consolidate_patient_record_change "
+                "--old-key ... --new-key ... instead.",
+                level=messages.WARNING,
+            )
+            return
+
+        keep = ranked[0]
+        to_merge = ranked[1:]
 
         merged_count = 0
         for merge_patient in to_merge:
             try:
-                merge_patients(keep=keep, merge=merge_patient)
+                merge_patients(
+                    keep=keep,
+                    merge=merge_patient,
+                    trigger_kind=PatientMergeOperation.TriggerKind.MANUAL_ADMIN,
+                )
                 merged_count += 1
             except Exception as exc:
                 self.message_user(
@@ -241,8 +381,9 @@ class PatientAdmin(admin.ModelAdmin):
                     level=messages.ERROR,
                 )
 
-        self.message_user(
-            request,
-            f"Merged {merged_count} patient(s) into {keep} (ID={keep.pk}).",
-            level=messages.SUCCESS,
-        )
+        if merged_count:
+            self.message_user(
+                request,
+                f"Merged {merged_count} patient(s) into {keep} (ID={keep.pk}).",
+                level=messages.SUCCESS,
+            )

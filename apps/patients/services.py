@@ -9,7 +9,13 @@ from zoneinfo import ZoneInfo
 
 from django.db.models import Count, Q, QuerySet
 
-from apps.patients.models import Admission, AdmissionSourceAlias, Patient
+from apps.patients.models import (
+    Admission,
+    AdmissionSourceAlias,
+    Patient,
+    PatientMergeOperation,
+    PatientSourceAlias,
+)
 
 if TYPE_CHECKING:
     from apps.clinical_docs.models import ClinicalEvent
@@ -194,6 +200,33 @@ def ensure_admission_alias(
     return created
 
 
+def resolve_patient_by_source_key(
+    source_key: str,
+    *,
+    source_system: str = "tasy",
+) -> Patient | None:
+    """Resolve one canonical patient from current key or historical alias.
+
+    Current ``Patient.patient_source_key`` always takes precedence over
+    ``PatientSourceAlias``; blank/whitespace keys return ``None``.
+    """
+    key = (source_key or "").strip()
+    if not key:
+        return None
+    patient = Patient.objects.filter(
+        source_system=source_system,
+        patient_source_key=key,
+    ).first()
+    if patient is not None:
+        return patient
+    alias = (
+        PatientSourceAlias.objects.select_related("patient")
+        .filter(source_system=source_system, alias_key=key)
+        .first()
+    )
+    return alias.patient if alias is not None else None
+
+
 def search_patients_with_coverage(
     query: str | None = None,
 ) -> QuerySet[Patient]:
@@ -224,13 +257,15 @@ def search_patients_with_coverage(
     )
     if query:
         qs = qs.filter(
-            Q(name__icontains=query) | Q(patient_source_key__icontains=query)
+            Q(name__icontains=query)
+            | Q(patient_source_key__icontains=query)
+            | Q(source_aliases__alias_key__icontains=query)
         )
     return qs.order_by("name")
 
 
 def search_patients(query: str | None = None) -> QuerySet[Patient]:
-    """Search patients by name or patient_source_key.
+    """Search patients by name, patient_source_key, or historical alias.
 
     If query is None or empty, returns all patients ordered by name.
     Search is case-insensitive and uses partial matching (icontains).
@@ -238,8 +273,10 @@ def search_patients(query: str | None = None) -> QuerySet[Patient]:
     qs = Patient.objects.all()
     if query:
         qs = qs.filter(
-            Q(name__icontains=query) | Q(patient_source_key__icontains=query)
-        )
+            Q(name__icontains=query)
+            | Q(patient_source_key__icontains=query)
+            | Q(source_aliases__alias_key__icontains=query)
+        ).distinct()
     return qs.order_by("name")
 
 
@@ -270,53 +307,37 @@ def merge_patients(
     keep: Patient,
     merge: Patient,
     run: IngestionRun | None = None,
-) -> dict[str, int]:
-    """Merge 'merge' patient into 'keep' patient.
+    trigger_kind: str = PatientMergeOperation.TriggerKind.MANUAL_CLI,
+    evidence_tier: str = "",
+    consolidate_same_date_admissions: bool = True,
+) -> dict[str, int | str | None]:
+    """Merge ``merge`` patient into ``keep`` patient via hardened merge.
 
-    Re-points all Admissions and ClinicalEvents from merge to keep,
-    records the merge in PatientIdentifierHistory, and deletes merge.
-
-    Args:
-        keep: Patient to preserve.
-        merge: Patient to merge and delete.
-        run: Optional IngestionRun for audit trail.
-
-    Returns:
-        Dict with counts: admissions_moved, events_moved
+    Delegates to :func:`apps.patients.patient_merge.execute_patient_merge`
+    while returning backward-compatible summary counts plus operation UUIDs.
     """
-    from apps.clinical_docs.models import ClinicalEvent
-    from apps.patients.models import PatientIdentifierHistory
+    from apps.patients.patient_merge import execute_patient_merge
 
-    if keep.pk == merge.pk:
-        raise ValueError("Cannot merge a patient into itself.")
-
-    # Re-point admissions. ``all_objects`` is required: the default manager
-    # hides rows with ``merged_into`` set, and skipping them here would leave
-    # them cascading away with the deleted patient.
-    admissions_moved = Admission.all_objects.filter(
-        patient=merge
-    ).update(patient=keep)
-
-    # Re-point clinical events
-    events_moved = ClinicalEvent.objects.filter(
-        patient=merge
-    ).update(patient=keep)
-
-    # Record the merge
-    PatientIdentifierHistory.objects.create(
-        patient=keep,
-        identifier_type="patient_merge",
-        old_value=merge.patient_source_key,
-        new_value=keep.patient_source_key,
-        ingestion_run=run,
+    result = execute_patient_merge(
+        keep=keep,
+        merge=merge,
+        run=run,
+        trigger_kind=trigger_kind,
+        evidence_tier=evidence_tier,
+        consolidate_same_date_admissions=consolidate_same_date_admissions,
     )
-
-    # Delete the merged patient
-    merge.delete()
-
     return {
-        "admissions_moved": admissions_moved,
-        "events_moved": events_moved,
+        "admissions_moved": result.admissions_moved,
+        "events_moved": result.events_moved,
+        "movements_moved": result.movements_moved,
+        "movements_deduplicated": result.movements_deduplicated,
+        "cancelled_runs": result.cancelled_runs,
+        "operation_uuid": str(result.operation_uuid),
+        "admission_merge_operation_uuid": (
+            str(result.admission_merge_operation_uuid)
+            if result.admission_merge_operation_uuid is not None
+            else None
+        ),
     }
 
 

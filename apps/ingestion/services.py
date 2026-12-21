@@ -19,7 +19,11 @@ from apps.patients.models import (
     AdmissionSourceAlias,
     Patient,
 )
-from apps.patients.services import ensure_admission_alias, resolve_admission_identity
+from apps.patients.services import (
+    ensure_admission_alias,
+    resolve_admission_identity,
+    resolve_patient_by_source_key,
+)
 
 TZ_INSTITUTIONAL = ZoneInfo("America/Sao_Paulo")
 
@@ -122,13 +126,19 @@ def _upsert_patient(evolution: dict[str, Any], run: IngestionRun) -> Patient:
     new_name = evolution.get("patient_name", "").strip()
     new_name = " ".join(new_name.split())  # collapse whitespace
 
-    patient, created = Patient.objects.get_or_create(
+    patient = resolve_patient_by_source_key(
+        source_key,
         source_system=source_system,
-        patient_source_key=source_key,
-        defaults={
-            "name": new_name,
-        },
     )
+    created = False
+    if patient is None:
+        patient, created = Patient.objects.get_or_create(
+            source_system=source_system,
+            patient_source_key=source_key,
+            defaults={
+                "name": new_name,
+            },
+        )
     if not created and new_name and patient.name != new_name:
         old_name = patient.name
         patient.name = new_name

@@ -55,6 +55,7 @@ from apps.patients.services import (
     TZ_ADMISSION_IDENTITY,
     _bahia_day_bounds,
     resolve_admission_identity,
+    resolve_patient_by_source_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -254,10 +255,10 @@ def decide_discharge_match(
     if evidence.exit_datetime is None and evidence.exit_local_date is None:
         return _decision(RECONCILIATION_STATUS_PENDING, candidate_count=0)
 
-    patient = Patient.objects.filter(
+    patient = resolve_patient_by_source_key(
+        evidence.patient_record,
         source_system=evidence.source_system,
-        patient_source_key=evidence.patient_record,
-    ).first()
+    )
     if patient is None:
         return _decision(RECONCILIATION_STATUS_PATIENT_NOT_FOUND, candidate_count=0)
 
