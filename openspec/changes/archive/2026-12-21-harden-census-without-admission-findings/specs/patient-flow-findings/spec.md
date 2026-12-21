@@ -1,0 +1,163 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Patient flow findings are separate from technical outcomes
+
+The system SHALL calculate current operational findings without suppressing a
+technical failure and SHALL return closed presentation fields `code`, `label`,
+`severity` and `requires_manual_review`.
+
+#### Scenario: Recent attendance without admission is informational
+
+- **WHEN** the latest recognized run proves a recent encounter within the
+  previous 48 hours (`now - latest_outcome_at <= 48h`, non-future) and no
+  admission has subsequently appeared
+- **THEN** the patient receives `recent_encounter_without_admission`
+- **AND** the finding does not require manual review
+
+#### Scenario: Overdue recent attendance without admission escalates to manual review
+
+- **WHEN** a recognized `recent_encounter_without_admission` outcome is older
+  than 48 hours (`now - latest_outcome_at > 48h`), no active admission exists,
+  and newborn rules do not apply
+- **THEN** the patient receives `census_without_admission_overdue`
+- **AND** the finding has severity `warning` and requires manual review
+
+#### Scenario: Sustained census presence without active admission requires review
+
+- **WHEN** a non-newborn current-census patient has no active admission,
+  active census presence exceeds 48 hours, and any prior closed admission
+  ended more than 48 hours ago (or none exists)
+- **THEN** the patient receives `census_without_admission_overdue`
+- **AND** the finding has severity `warning` and requires manual review
+- **AND** patients discharged within the previous 48 hours are not flagged
+
+#### Scenario: Newborn waiting for registration is informational
+
+- **WHEN** a current-census patient is zero through four local days old and has
+  no admission
+- **THEN** the patient receives `newborn_waiting_registration`
+- **AND** the system does not create an admission or claim an error-free source
+  document
+
+#### Scenario: Possible newborn companion requires review
+
+- **WHEN** a current-census patient is five through 28 local days old, has no
+  admission and is in the configured Obstetrícia 3A source sector
+- **THEN** the patient receives `possible_newborn_companion`
+- **AND** the finding explicitly requires manual review
+
+#### Scenario: Recent admission awaits first evolution
+
+- **WHEN** the current admission began less than 48 hours ago and has no events
+- **THEN** the patient receives `recent_admission_awaiting_first_evolution`
+- **AND** observation-sector context may refine the label without becoming the
+  sole evidence
+
+#### Scenario: Older active admission with recent movement is a stale mirror
+
+- **WHEN** an active admission is at least 48 hours old, its patient remains in
+  the current census, it has no event in the previous 48 hours and the
+  patient entered a sector within the previous 48 hours
+- **THEN** the patient receives `mirror_stale_admission`
+- **AND** the finding requires manual review to close the orphan admission in
+  the internal mirror
+- **AND** the system does not mutate the admission, the movement ledger or any
+  run
+
+#### Scenario: Older active admission without recent movement can be suspected residual
+
+- **WHEN** an active admission is at least 48 hours old, its patient remains in
+  the current census, it has no event in the previous 48 hours and the patient
+  has no sector entry within the previous 48 hours
+- **THEN** the patient receives `suspected_legacy_residual`
+- **AND** the finding requires manual review
+- **AND** the system does not claim that discharge is confirmed
+
+#### Scenario: Invalid movement evidence fails closed
+
+- **WHEN** the latest sector entry timestamp is in the future relative to the
+  evaluation instant
+- **THEN** the movement is treated as absent and the patient keeps the
+  legacy-residual reading
+
+#### Scenario: Timeout remains technical
+
+- **WHEN** a patient satisfies an operational finding and the corresponding
+  full-sync failed with timeout or another normalized reason
+- **THEN** the finding and technical failure remain independently visible
+- **AND** the technical run is not changed to succeeded
+
+### Requirement: Patient flow findings are visible on authorized pages
+
+The system SHALL display the same current finding semantics on `/censo`,
+`/beds` and the patient admissions page under existing authentication.
+
+#### Scenario: Current census row shows a finding
+
+- **WHEN** an authenticated user opens `/censo` for a patient with a current
+  finding
+- **THEN** the desktop row and mobile card display an accessible badge
+
+#### Scenario: Current census supports filtering overdue patients without admission
+
+- **WHEN** an authenticated user filters `/censo` with `?finding=sem_internacao`
+  or exports that filtered view
+- **THEN** the list and export include only current-census patients whose
+  primary finding is `census_without_admission_overdue`
+
+#### Scenario: Bed detail shows a finding
+
+- **WHEN** an authenticated user opens `/beds` and an identified patient has a
+  current finding
+- **THEN** every applicable patient presentation displays the same finding
+- **AND** official occupancy values remain unchanged
+
+#### Scenario: Admissions page shows a finding
+
+- **WHEN** an authenticated user opens the admissions page for a patient with a
+  current finding
+- **THEN** the page displays its label and whether manual review is required
+
+#### Scenario: Existing authorization is preserved
+
+- **WHEN** an anonymous user requests any affected page
+- **THEN** existing login redirection remains
+- **AND** no finding or patient information is disclosed
+
+### Requirement: Finding labels use hospital-accessible language
+
+Visible finding labels SHALL use hospital-operational language and SHALL
+NOT expose internal system terminology, with the residual, mirror-stale, and
+overdue-without-admission labels pinned as closed texts.
+
+#### Scenario: Residual suspicion label renders without system jargon
+
+- **WHEN** the `suspected_legacy_residual` finding renders on any surface
+  (census, beds, admissions or ingestion metrics)
+- **THEN** the visible label is exactly "Suspeita de paciente residual"
+- **AND** the label contains no system or IT terminology such as "legado"
+
+#### Scenario: Mirror-stale label names the two possible causes
+
+- **WHEN** the `mirror_stale_admission` finding renders on any surface
+- **THEN** the visible label is exactly "Suspeita de internação antiga em
+  aberto ou alta não detectada"
+- **AND** the label contains no system or IT terminology such as "espelho"
+  or "órfã"
+- **AND** the label does not assert which of the two causes holds
+
+#### Scenario: Overdue census-without-admission label uses hospital language
+
+- **WHEN** the `census_without_admission_overdue` finding renders on any surface
+- **THEN** the visible label is exactly "Presença no censo sem internação há
+  mais de 48h"
+- **AND** the label contains no system or IT terminology
+
+#### Scenario: Label changes are presentational only
+
+- **WHEN** any finding label renders
+- **THEN** the finding code, severity and manual-review flag remain
+  unchanged
+- **AND** nothing is persisted or migrated by the label itself

@@ -104,10 +104,28 @@ technical failure and SHALL return closed presentation fields `code`, `label`,
 
 #### Scenario: Recent attendance without admission is informational
 
-- **WHEN** the latest recognized run proves a recent encounter and no admission
-  has subsequently appeared
+- **WHEN** the latest recognized run proves a recent encounter within the
+  previous 48 hours (`now - latest_outcome_at <= 48h`, non-future) and no
+  admission has subsequently appeared
 - **THEN** the patient receives `recent_encounter_without_admission`
 - **AND** the finding does not require manual review
+
+#### Scenario: Overdue recent attendance without admission escalates to manual review
+
+- **WHEN** a recognized `recent_encounter_without_admission` outcome is older
+  than 48 hours (`now - latest_outcome_at > 48h`), no active admission exists,
+  and newborn rules do not apply
+- **THEN** the patient receives `census_without_admission_overdue`
+- **AND** the finding has severity `warning` and requires manual review
+
+#### Scenario: Sustained census presence without active admission requires review
+
+- **WHEN** a non-newborn current-census patient has no active admission,
+  active census presence exceeds 48 hours, and any prior closed admission
+  ended more than 48 hours ago (or none exists)
+- **THEN** the patient receives `census_without_admission_overdue`
+- **AND** the finding has severity `warning` and requires manual review
+- **AND** patients discharged within the previous 48 hours are not flagged
 
 #### Scenario: Newborn waiting for registration is informational
 
@@ -202,6 +220,13 @@ The system SHALL display the same current finding semantics on `/censo`,
   finding
 - **THEN** the desktop row and mobile card display an accessible badge
 
+#### Scenario: Current census supports filtering overdue patients without admission
+
+- **WHEN** an authenticated user filters `/censo` with `?finding=sem_internacao`
+  or exports that filtered view
+- **THEN** the list and export include only current-census patients whose
+  primary finding is `census_without_admission_overdue`
+
 #### Scenario: Bed detail shows a finding
 
 - **WHEN** an authenticated user opens `/beds` and an identified patient has a
@@ -224,8 +249,8 @@ The system SHALL display the same current finding semantics on `/censo`,
 ### Requirement: Finding labels use hospital-accessible language
 
 Visible finding labels SHALL use hospital-operational language and SHALL
-NOT expose internal system terminology, with the residual and
-mirror-stale labels pinned as closed texts.
+NOT expose internal system terminology, with the residual, mirror-stale, and
+overdue-without-admission labels pinned as closed texts.
 
 #### Scenario: Residual suspicion label renders without system jargon
 
@@ -242,6 +267,13 @@ mirror-stale labels pinned as closed texts.
 - **AND** the label contains no system or IT terminology such as "espelho"
   or "órfã"
 - **AND** the label does not assert which of the two causes holds
+
+#### Scenario: Overdue census-without-admission label uses hospital language
+
+- **WHEN** the `census_without_admission_overdue` finding renders on any surface
+- **THEN** the visible label is exactly "Presença no censo sem internação há
+  mais de 48h"
+- **AND** the label contains no system or IT terminology
 
 #### Scenario: Label changes are presentational only
 
