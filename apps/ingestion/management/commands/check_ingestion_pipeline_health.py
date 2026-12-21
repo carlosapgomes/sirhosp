@@ -248,10 +248,36 @@ class Command(BaseCommand):
             f"event_age_minutes={_int_text(freshness.event_age_minutes)}"
         )
         render_reconciliation_block(self.stdout, result)
+        render_record_change_block(self.stdout, result)
         if not result.healthy:
             self.stdout.write(
                 f"violations: {format_violations(result)}"
             )
+
+
+def render_record_change_block(stdout, result) -> None:
+    """Render the zero-PHI aggregate record-change continuity summary."""
+    record_change = result.record_change
+    statuses = (
+        "none"
+        if not record_change.by_status
+        else ",".join(
+            f"{status}={count}" for status, count in record_change.by_status
+        )
+    )
+    p95 = (
+        "none"
+        if record_change.new_inpatient_mirror_latency_p95_seconds is None
+        else f"{record_change.new_inpatient_mirror_latency_p95_seconds:.1f}"
+    )
+    stdout.write(
+        "record_change: "
+        f"open={record_change.open_count} "
+        f"repeated_invalid_payload_records="
+        f"{record_change.repeated_invalid_payload_records} "
+        f"new_inpatient_mirror_latency_p95_seconds={p95} "
+        f"by_status={statuses}"
+    )
 
 
 def render_reconciliation_block(stdout, result) -> None:

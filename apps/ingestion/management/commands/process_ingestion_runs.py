@@ -254,7 +254,7 @@ class Command(BaseCommand):
             .filter(
                 Q(next_retry_at__isnull=True) | Q(next_retry_at__lte=now),
             )
-            .order_by("pk")
+            .order_by("-priority", "pk")
             .first()
         )
 

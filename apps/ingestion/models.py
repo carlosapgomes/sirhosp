@@ -117,6 +117,12 @@ class IngestionRun(models.Model):
         "claim. Used by stale-recovery to distinguish a live worker "
         "from an abandoned run.",
     )
+    priority = models.SmallIntegerField(
+        default=0,
+        db_default=0,
+        db_index=True,
+        help_text="Queue scheduling priority (higher values are claimed first).",
+    )
 
     class Meta:
         ordering = ["-started_at"]

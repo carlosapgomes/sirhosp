@@ -27,6 +27,10 @@ from apps.patients.services import (
 
 TZ_INSTITUTIONAL = ZoneInfo("America/Sao_Paulo")
 
+PRIORITY_NORMAL = 0
+PRIORITY_NEW_INPATIENT = 10
+PRIORITY_RECORD_CHANGE = 20
+
 
 # ---------------------------------------------------------------------------
 # Public helpers
@@ -516,10 +520,39 @@ def queue_ingestion_run(
     )
 
 
+def _queue_patient_intent_run(
+    *,
+    patient_record: str,
+    intent: str,
+    batch: CensusExecutionBatch | None = None,
+    priority: int = PRIORITY_NORMAL,
+) -> IngestionRun:
+    """Upgrade matching queued runs with lower priority and enqueue a new run."""
+    if patient_record:
+        IngestionRun.objects.filter(
+            status="queued",
+            intent=intent,
+            parameters_json__patient_record=patient_record,
+            priority__lt=priority,
+        ).update(priority=priority)
+
+    return IngestionRun.objects.create(
+        status="queued",
+        intent=intent,
+        priority=priority,
+        parameters_json={
+            "patient_record": patient_record,
+            "intent": intent,
+        },
+        batch=batch,
+    )
+
+
 def queue_admissions_only_run(
     *,
     patient_record: str,
     batch: CensusExecutionBatch | None = None,
+    priority: int = PRIORITY_NORMAL,
 ) -> IngestionRun:
     """Create an IngestionRun for admissions-only synchronization.
 
@@ -530,18 +563,17 @@ def queue_admissions_only_run(
     Args:
         patient_record: Patient record identifier (prontuário).
         batch: Optional CensusExecutionBatch to link this run to.
+        priority: Queue scheduling priority (upgrades any matching queued run
+            with a lower priority).
 
     Returns:
         IngestionRun instance with status=queued and intent='admissions_only'.
     """
-    return IngestionRun.objects.create(
-        status="queued",
+    return _queue_patient_intent_run(
+        patient_record=patient_record,
         intent="admissions_only",
-        parameters_json={
-            "patient_record": patient_record,
-            "intent": "admissions_only",
-        },
         batch=batch,
+        priority=priority,
     )
 
 
@@ -549,6 +581,7 @@ def queue_demographics_only_run(
     *,
     patient_record: str,
     batch: CensusExecutionBatch | None = None,
+    priority: int = PRIORITY_NORMAL,
 ) -> IngestionRun:
     """Create an IngestionRun for demographics-only extraction.
 
@@ -558,18 +591,17 @@ def queue_demographics_only_run(
     Args:
         patient_record: Patient record identifier (prontuário).
         batch: Optional CensusExecutionBatch to link this run to.
+        priority: Queue scheduling priority (upgrades any matching queued run
+            with a lower priority).
 
     Returns:
         IngestionRun instance with status=queued and intent='demographics_only'.
     """
-    return IngestionRun.objects.create(
-        status="queued",
+    return _queue_patient_intent_run(
+        patient_record=patient_record,
         intent="demographics_only",
-        parameters_json={
-            "patient_record": patient_record,
-            "intent": "demographics_only",
-        },
         batch=batch,
+        priority=priority,
     )
 
 

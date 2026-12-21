@@ -190,7 +190,8 @@ from apps.ingestion.services import (
     queue_demographics_only_run,
     upsert_patient_demographics,
 )
-from apps.patients.models import Admission, Patient
+from apps.patients.models import Admission, Patient, PatientSourceAlias
+from apps.patients.record_change import evaluate_pending_record_change_for_key
 
 # ---------------------------------------------------------------------------
 # Default configuration
@@ -1042,7 +1043,7 @@ class Command(BaseCommand):
             IngestionRun.objects
             .select_for_update(skip_locked=True)
             .filter(Command._eligible_work_filter())
-            .order_by("pk")
+            .order_by("-priority", "pk")
             .first()
         )
 
@@ -1571,6 +1572,11 @@ class Command(BaseCommand):
             # persistence or success bookkeeping.
             ensure_nonempty_batch_admissions(run.batch_id, result)
         except EmptyAdmissionsSnapshotError as exc:
+            # R3: superseded record keys already mapped in PatientSourceAlias
+            # must stop retrying empty captures cleanly without encounter fallback.
+            if self._is_superseded_patient_key(patient_record):
+                self._finalize_superseded_key_run(run, adapter, stage_start)
+                return
             # PFIF-S1 R5: a batch-bound empty capture may consult the legacy
             # Atendimentos table ONCE before failing closed. Only this
             # exception branch (batch-bound empty admissions) may use the
@@ -1693,6 +1699,12 @@ class Command(BaseCommand):
 
         # Mark attempt as succeeded
         self._mark_latest_attempt_succeeded(run)
+
+        evaluate_pending_record_change_for_key(
+            patient_record=patient_record,
+            source_system="tasy",
+            run=run,
+        )
 
         # Enqueue follow-ups under the same conditions as the current worker:
         # demographics_only only for standalone runs (RPAP-S3: the census
@@ -1835,6 +1847,80 @@ class Command(BaseCommand):
             f"  {self._run_label(run)} admissions-only succeeded "
             f"(persistent session, recognized recent encounter without "
             f"admission, admissions_seen=0)"
+        )
+
+    @staticmethod
+    def _is_superseded_patient_key(patient_record: str) -> bool:
+        cleaned = (patient_record or "").strip()
+        if not cleaned:
+            return False
+        return PatientSourceAlias.objects.filter(
+            source_system="tasy",
+            alias_key=cleaned,
+        ).exists()
+
+    def _finalize_superseded_key_run(
+        self,
+        run: IngestionRun,
+        adapter: PersistentExtractionAdapter,
+        stage_start: Any,
+    ) -> None:
+        """Finalize an empty admissions capture on a superseded key without retry."""
+        from apps.ingestion.run_lifecycle import record_final_run_failure
+
+        reason = "superseded_patient_key"
+        safe_msg = "Patient key superseded by alias."
+        self._record_stage(
+            run,
+            "admissions_capture",
+            "failed",
+            stage_start,
+            details_json={"error_type": reason, "error_message": safe_msg},
+        )
+        adapter.cleanup_after_failure()
+
+        now = timezone.now()
+        attempt = (
+            IngestionRunAttempt.objects.filter(run=run)
+            .order_by("-attempt_number")
+            .first()
+        )
+        if attempt is not None:
+            attempt.finished_at = now
+            attempt.status = "failed"
+            attempt.failure_reason = reason
+            attempt.timed_out = False
+            attempt.error_message = safe_msg
+            attempt.save(
+                update_fields=[
+                    "finished_at",
+                    "status",
+                    "failure_reason",
+                    "timed_out",
+                    "error_message",
+                ]
+            )
+
+        run.status = "failed"
+        run.failure_reason = reason
+        run.next_retry_at = None
+        run.finished_at = now
+        run.timed_out = False
+        run.error_message = safe_msg
+        run.save(
+            update_fields=[
+                "status",
+                "failure_reason",
+                "next_retry_at",
+                "finished_at",
+                "timed_out",
+                "error_message",
+            ]
+        )
+        record_final_run_failure(run)
+        self._try_close_batch(run.batch)
+        self.stderr.write(
+            f"  {self._run_label(run)} failed permanently (reason={reason})"
         )
 
     # ------------------------------------------------------------------
@@ -1991,6 +2077,11 @@ class Command(BaseCommand):
         run.save()
 
         self._mark_latest_attempt_succeeded(run)
+        evaluate_pending_record_change_for_key(
+            patient_record=patient_record,
+            source_system="tasy",
+            run=run,
+        )
         self._try_close_batch(run.batch)
 
         self.stdout.write(
@@ -2316,6 +2407,11 @@ class Command(BaseCommand):
         run.save()
 
         self._mark_latest_attempt_succeeded(run)
+        evaluate_pending_record_change_for_key(
+            patient_record=patient_record,
+            source_system="tasy",
+            run=run,
+        )
         self._try_close_batch(run.batch)
 
         self.stdout.write(
@@ -2549,6 +2645,11 @@ class Command(BaseCommand):
         run.save()
 
         self._mark_latest_attempt_succeeded(run)
+        evaluate_pending_record_change_for_key(
+            patient_record=patient_record,
+            source_system="tasy",
+            run=run,
+        )
         self._try_close_batch(run.batch)
 
         self.stdout.write(

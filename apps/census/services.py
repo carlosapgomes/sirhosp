@@ -26,6 +26,7 @@ from apps.census.models import (
     PatientMovement,
 )
 from apps.census.occupancy import materialize_occupancy_measurement
+from apps.census.record_change import detect_record_change_candidates
 from apps.ingestion.extractors.subprocess_utils import (
     SubprocessTimeoutError,
     run_subprocess,
@@ -40,6 +41,9 @@ from apps.ingestion.historical_extraction import (
 )
 from apps.ingestion.models import CensusExecutionBatch, IngestionRun
 from apps.ingestion.services import (
+    PRIORITY_NEW_INPATIENT,
+    PRIORITY_NORMAL,
+    PRIORITY_RECORD_CHANGE,
     queue_admissions_only_run,
     queue_demographics_only_run,
 )
@@ -746,6 +750,7 @@ def process_census_snapshot(
     # any clinical effect; unknown sectors, missing capacities and name
     # mismatches are valid measurement states and never block processing.
     if run_id is not None:
+        effective_run_id: int | None = run_id
         occupancy = materialize_occupancy_measurement(run_id=run_id)
         materialization_status: str | None = occupancy.status
         occupancy_measurement_id: int | None = (
@@ -755,6 +760,7 @@ def process_census_snapshot(
         )
     else:
         provenance_run_id = resolve_single_census_run(snapshots)
+        effective_run_id = provenance_run_id
         if provenance_run_id is None:
             materialization_status = "missing_provenance"
             occupancy_measurement_id = None
@@ -833,6 +839,16 @@ def process_census_snapshot(
     updated_count = 0
     enqueued_count = 0
 
+    prontuarios = [entry["prontuario"] for entry in patients_to_process]
+    patients_with_open_admissions = set(
+        Admission.objects.filter(
+            discharge_date__isnull=True,
+            patient__source_system="tasy",
+            patient__patient_source_key__in=prontuarios,
+        ).values_list("patient__patient_source_key", flat=True)
+    )
+
+    patient_by_key: dict[str, Patient] = {}
     for entry in patients_to_process:
         prontuario = entry["prontuario"]
         nome = entry["nome"]
@@ -856,13 +872,38 @@ def process_census_snapshot(
 
         # Sync ward/bed from census to the most recent active admission
         _sync_admission_ward_bed(patient, setor, leito)
+        patient_by_key[prontuario] = patient
+
+    record_change_keys = detect_record_change_candidates(
+        current_snapshots=snapshots,
+        current_run_id=effective_run_id,
+        patients_with_open_admissions=patients_with_open_admissions,
+        patient_by_key=patient_by_key,
+    )
+
+    for entry in patients_to_process:
+        prontuario = entry["prontuario"]
+        if prontuario in record_change_keys:
+            priority = PRIORITY_RECORD_CHANGE
+        elif prontuario in patients_with_open_admissions:
+            priority = PRIORITY_NORMAL
+        else:
+            priority = PRIORITY_NEW_INPATIENT
 
         # Enqueue admissions-only run for this patient
-        queue_admissions_only_run(patient_record=prontuario, batch=batch)
+        queue_admissions_only_run(
+            patient_record=prontuario,
+            batch=batch,
+            priority=priority,
+        )
         enqueued_count += 1
 
         # Enqueue demographics-only run for this patient
-        queue_demographics_only_run(patient_record=prontuario, batch=batch)
+        queue_demographics_only_run(
+            patient_record=prontuario,
+            batch=batch,
+            priority=priority,
+        )
 
     total_skipped = no_pront_skipped + dup_skipped
 

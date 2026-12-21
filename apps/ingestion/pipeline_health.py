@@ -36,6 +36,7 @@ memory.
 
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -55,11 +56,14 @@ from apps.ingestion.extractors.patient_flow_snapshot import (
     EncounterRecency,
 )
 from apps.ingestion.models import IngestionRun, IngestionRunStageMetric
+from apps.ingestion.services import PRIORITY_NEW_INPATIENT
 from apps.patients.models import (
     RECONCILIATION_STATUS_AMBIGUOUS,
     RECONCILIATION_STATUS_CONFLICT,
     RECONCILIATION_STATUS_PENDING,
+    RECORD_CHANGE_CASE_STATUSES,
     Admission,
+    PatientRecordChangeCase,
     StaleAdmissionCase,
 )
 from apps.patients.services import TZ_ADMISSION_IDENTITY
@@ -108,6 +112,7 @@ _DISCHARGE_INTENT = "discharge_extraction"
 DISCHARGE_PERSISTENCE_STAGE = "discharge_persistence"
 _CENSUS_SOURCE_SYSTEM = "tasy"
 _CONFIRMED_ZERO_MIN_ATTEMPTS = 2
+_REPEATED_INVALID_PAYLOAD_STREAK = 3
 _BACKLOG_GROUP_PENDING = "pending"
 _BACKLOG_GROUP_AMBIGUOUS = "ambiguous"
 _BACKLOG_GROUP_CONFLICT = "conflict"
@@ -246,6 +251,16 @@ class ReconciliationHealthStats:
 
 
 @dataclass(frozen=True)
+class RecordChangeHealthStats:
+    """Aggregate zero-PHI record-change continuity metrics."""
+
+    by_status: tuple[tuple[str, int], ...] = ()
+    open_count: int = 0
+    repeated_invalid_payload_records: int = 0
+    new_inpatient_mirror_latency_p95_seconds: float | None = None
+
+
+@dataclass(frozen=True)
 class HealthViolation:
     """A single violated invariant/threshold with its aggregate count."""
 
@@ -264,6 +279,7 @@ class HealthResult:
     freshness: FreshnessStats
     reconciliation: ReconciliationHealthStats
     violations: tuple[HealthViolation, ...] = ()
+    record_change: RecordChangeHealthStats = RecordChangeHealthStats()
 
     @property
     def healthy(self) -> bool:
@@ -294,6 +310,7 @@ def evaluate_pipeline_health(
     full_sync = _evaluate_full_sync(config, since, violations)
     freshness = _evaluate_freshness(config, now, violations)
     reconciliation = _evaluate_exit_reconciliation(config, now, violations)
+    record_change = _evaluate_record_change(since)
 
     return HealthResult(
         window_hours=config.window_hours,
@@ -303,6 +320,7 @@ def evaluate_pipeline_health(
         freshness=freshness,
         reconciliation=reconciliation,
         violations=tuple(violations),
+        record_change=record_change,
     )
 
 
@@ -928,3 +946,85 @@ def _midnight_utc(value: date | None) -> datetime | None:
     if value is None:
         return None
     return datetime.combine(value, time.min, tzinfo=dt_timezone.utc)
+
+
+def _evaluate_record_change(since: datetime) -> RecordChangeHealthStats:
+    """Evaluate aggregate, zero-PHI record-change continuity diagnostics.
+
+    Informational only: never emits HealthViolation entries and never
+    returns record keys or patient names.
+    """
+    raw_counts = dict(
+        PatientRecordChangeCase.objects.values("status")
+        .annotate(count=Count("pk"))
+        .values_list("status", "count")
+    )
+    by_status = tuple(
+        (status, int(raw_counts.get(status, 0)))
+        for status in RECORD_CHANGE_CASE_STATUSES
+    )
+    open_count = PatientRecordChangeCase.objects.filter(
+        resolved_at__isnull=True
+    ).count()
+    return RecordChangeHealthStats(
+        by_status=by_status,
+        open_count=open_count,
+        repeated_invalid_payload_records=_count_repeated_invalid_payload_records(
+            since
+        ),
+        new_inpatient_mirror_latency_p95_seconds=(
+            _new_inpatient_mirror_latency_p95_seconds(since)
+        ),
+    )
+
+
+def _count_repeated_invalid_payload_records(since: datetime) -> int:
+    """Count distinct patient_record keys with >= 3 consecutive invalid_payload
+    failures on admissions_only in the window."""
+    runs = (
+        IngestionRun.objects.filter(
+            intent="admissions_only",
+            status__in=("succeeded", "failed"),
+            finished_at__gte=since,
+        )
+        .order_by("finished_at", "pk")
+        .values_list(
+            "parameters_json__patient_record",
+            "status",
+            "failure_reason",
+        )
+    )
+    streaks: dict[str, int] = defaultdict(int)
+    repeated_records: set[str] = set()
+    for raw_record, status, failure_reason in runs:
+        record_key = str(raw_record).strip() if raw_record is not None else ""
+        if not record_key:
+            continue
+        if status == "failed" and failure_reason == "invalid_payload":
+            streaks[record_key] += 1
+            if streaks[record_key] >= _REPEATED_INVALID_PAYLOAD_STREAK:
+                repeated_records.add(record_key)
+        else:
+            streaks[record_key] = 0
+    return len(repeated_records)
+
+
+def _new_inpatient_mirror_latency_p95_seconds(since: datetime) -> float | None:
+    """Nearest-rank p95 latency (finished_at - queued_at) for high-priority
+    succeeded admissions_only runs in the window, or None when empty."""
+    timestamps = IngestionRun.objects.filter(
+        intent="admissions_only",
+        status="succeeded",
+        priority__gte=PRIORITY_NEW_INPATIENT,
+        finished_at__gte=since,
+        finished_at__isnull=False,
+    ).values_list("queued_at", "finished_at")
+    durations = sorted(
+        max(0.0, (finished_at - queued_at).total_seconds())
+        for queued_at, finished_at in timestamps
+        if queued_at is not None and finished_at is not None
+    )
+    if not durations:
+        return None
+    index = math.ceil(0.95 * len(durations)) - 1
+    return float(durations[index])
