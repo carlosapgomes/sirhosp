@@ -62,8 +62,9 @@
       <div class="col-6 col-md-2">
         <label for="finding" class="form-label small fw-semibold text-muted">Situação</label>
         <select class="form-select" id="finding" name="finding">
-          <option value=""{% if finding_filter != 'residual' %} selected{% endif %}>Todos os pacientes</option>
+          <option value=""{% if finding_filter != 'residual' and finding_filter != 'sem_internacao' %} selected{% endif %}>Todos os pacientes</option>
           <option value="residual"{% if finding_filter == 'residual' %} selected{% endif %}>Suspeita de paciente residual</option>
+          <option value="sem_internacao"{% if finding_filter == 'sem_internacao' %} selected{% endif %}>Presença no censo sem internação (> 48h)</option>
         </select>
       </div>
       <div class="col-6 col-md-2">

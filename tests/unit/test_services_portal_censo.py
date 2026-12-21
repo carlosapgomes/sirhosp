@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from io import BytesIO
 
 import openpyxl
@@ -10,6 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.census.models import BedStatus, CensusSnapshot, Specialty
+from apps.ingestion.models import IngestionRun, IngestionRunStageMetric
 
 
 @pytest.mark.django_db
@@ -571,3 +573,94 @@ class TestCensoExportButton:
         assert 'ordenar=tempo_desc' in content
         # The export route must be in the link along with at least one param
         assert export_url in content
+
+
+@pytest.mark.django_db
+class TestCensoSemInternacaoFilter:
+    """HCAF-S2: ?finding=sem_internacao filter and XLSX export parity."""
+
+    @staticmethod
+    def _seed_overdue_and_other(now):
+        overdue_pront = "SEM1001"
+        CensusSnapshot.objects.create(
+            captured_at=now,
+            setor="UTI A",
+            leito="01",
+            prontuario=overdue_pront,
+            nome="PACIENTE SEM INTERN",
+            especialidade="NEF",
+            bed_status=BedStatus.OCCUPIED,
+        )
+        run = IngestionRun.objects.create(
+            status="succeeded",
+            intent="admissions_only",
+            parameters_json={"patient_record": overdue_pront},
+        )
+        started = now - timedelta(hours=72)
+        IngestionRunStageMetric.objects.create(
+            run=run,
+            stage_name="encounter_fallback",
+            status="succeeded",
+            started_at=started,
+            finished_at=started,
+            details_json={
+                "outcome": "recent_encounter_without_admission",
+                "recency": "recent_confirmed",
+            },
+        )
+
+        recent_pront = "SEM1002"
+        CensusSnapshot.objects.create(
+            captured_at=now,
+            setor="UTI A",
+            leito="02",
+            prontuario=recent_pront,
+            nome="PACIENTE RECENTE",
+            especialidade="NEF",
+            bed_status=BedStatus.OCCUPIED,
+        )
+        recent_run = IngestionRun.objects.create(
+            status="succeeded",
+            intent="admissions_only",
+            parameters_json={"patient_record": recent_pront},
+        )
+        recent_started = now - timedelta(hours=2)
+        IngestionRunStageMetric.objects.create(
+            run=recent_run,
+            stage_name="encounter_fallback",
+            status="succeeded",
+            started_at=recent_started,
+            finished_at=recent_started,
+            details_json={
+                "outcome": "recent_encounter_without_admission",
+                "recency": "recent_confirmed",
+            },
+        )
+        return overdue_pront, recent_pront
+
+    def test_censo_filters_by_sem_internacao(self, admin_client):
+        now = timezone.now()
+        self._seed_overdue_and_other(now)
+
+        url = reverse("services_portal:censo") + "?finding=sem_internacao"
+        response = admin_client.get(url)
+        content = response.content.decode()
+        assert response.status_code == 200
+        assert "PACIENTE SEM INTERN" in content
+        assert "PACIENTE RECENTE" not in content
+        assert '<option value="sem_internacao" selected>' in content
+
+    def test_censo_export_applies_sem_internacao_filter(self, admin_client):
+        now = timezone.now()
+        overdue_pront, _ = self._seed_overdue_and_other(now)
+
+        url = (
+            reverse("services_portal:censo_export_xlsx")
+            + "?finding=sem_internacao"
+        )
+        response = admin_client.get(url)
+        assert response.status_code == 200
+        wb = openpyxl.load_workbook(BytesIO(response.content))
+        ws = wb.active
+        rows = list(ws.iter_rows(min_row=2, values_only=True))
+        assert [row[0] for row in rows] == [overdue_pront]

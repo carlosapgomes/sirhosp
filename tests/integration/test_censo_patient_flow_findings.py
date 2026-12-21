@@ -1069,6 +1069,8 @@ class TestMirrorStaleAdmissionCensoSurface:
 # ── CRF-S1: residual-finding filter on /censo/ + WYSIWYG export ───────
 
 RESIDUAL_OPTION = "residual"
+SEM_INTERNACAO_OPTION = "sem_internacao"
+SEM_INTERNACAO_OPTION_LABEL = "Presença no censo sem internação (> 48h)"
 CENSO_EMPTY_STATE = "Nenhum paciente internado no momento."
 XLSX_HEADERS = [
     "Registro",
@@ -1168,7 +1170,7 @@ class TestCensoFindingFilter:
         absent_select = _finding_select_markup(absent_content)
         assert '<option value="" selected>' in absent_select
         assert absent_select.count("selected") == 1
-        assert absent_select.count('value="') == 2
+        assert absent_select.count('value="') == 3
 
         unknown = admin_client.get(url + "?finding=bogus")
         unknown_content = unknown.content.decode()
@@ -1393,3 +1395,194 @@ class TestCensusWithoutAdmissionOverdueBulk:
         assert findings["HCAF011"].code == R_OVERDUE
         assert findings["HCAF012"].code == R_OVERDUE
         assert findings["HCAF013"].code == R_RESIDUAL
+
+
+# ── HCAF-S2: ?finding=sem_internacao filter & WYSIWYG export parity ──
+
+
+def make_overdue_outcome_patient(pront: str, *, now: datetime) -> None:
+    """Overdue patient via expired encounter_fallback outcome (> 48h)."""
+    make_census_row(pront, captured_at=now)
+    make_recent_outcome(pront, started_at=now - timedelta(hours=72))
+
+
+def make_overdue_sustained_patient(pront: str, *, now: datetime) -> Patient:
+    """Overdue patient via sustained active census presence (> 48h)."""
+    patient = make_patient(pront)
+    make_census_row(pront, captured_at=now)
+    make_active_admission(
+        patient,
+        admission_date=now - timedelta(days=10),
+        created_at=now - timedelta(days=10),
+        discharge_date=now - timedelta(days=5),
+    )
+    make_movement(patient, first_seen_at=now - timedelta(hours=72))
+    return patient
+
+
+@pytest.mark.django_db
+class TestCensoSemInternacaoFilter:
+    """HCAF-S2: ``?finding=sem_internacao`` narrows the list and export."""
+
+    def test_sem_internacao_filter_returns_only_overdue_patients(
+        self, admin_client
+    ):
+        now = timezone.now()
+        overdue_outcome = "HCAF201"
+        overdue_sustained = "HCAF202"
+        residual = "HCAF203"
+        recent = "HCAF204"
+        newborn = "HCAF205"
+
+        make_overdue_outcome_patient(overdue_outcome, now=now)
+        make_overdue_sustained_patient(overdue_sustained, now=now)
+        make_residual_patient(residual, now=now)
+        make_census_row(recent, captured_at=now)
+        make_recent_outcome(recent, started_at=now - timedelta(hours=2))
+        make_patient(
+            newborn,
+            date_of_birth=timezone.localdate() - timedelta(days=2),
+        )
+        make_census_row(newborn, captured_at=now)
+
+        resp = admin_client.get(
+            reverse("services_portal:censo")
+            + f"?finding={SEM_INTERNACAO_OPTION}"
+        )
+        content = resp.content.decode()
+
+        assert resp.status_code == 200
+        assert overdue_outcome in content
+        assert overdue_sustained in content
+        assert residual not in content
+        assert recent not in content
+        assert newborn not in content
+        assert content.count(EXPECTED[R_OVERDUE][0]) >= 4
+        assert "2 pacientes encontrados" in content
+
+    def test_sem_internacao_dropdown_option_and_selected_state(
+        self, admin_client
+    ):
+        now = timezone.now()
+        make_overdue_outcome_patient("HCAF211", now=now)
+        url = reverse("services_portal:censo")
+
+        resp = admin_client.get(url + f"?finding={SEM_INTERNACAO_OPTION}")
+        content = resp.content.decode()
+        select = _finding_select_markup(content)
+
+        assert resp.status_code == 200
+        assert f'<option value="{SEM_INTERNACAO_OPTION}" selected>' in select
+        assert SEM_INTERNACAO_OPTION_LABEL in select
+        assert select.count("selected") == 1
+        assert select.count('value="') == 3
+
+        padded = admin_client.get(url + "?finding=%20sem_internacao%20")
+        assert padded.status_code == 200
+        assert "HCAF211" in padded.content.decode()
+
+    def test_sem_internacao_combines_with_other_filters_and_preserves_export_link(
+        self, admin_client
+    ):
+        now = timezone.now()
+        match = "HCAF221"
+        other_sector = "HCAF222"
+        make_census_row(
+            match,
+            setor="UTI SINTETICA",
+            setor_codigo="777",
+            captured_at=now,
+        )
+        make_recent_outcome(match, started_at=now - timedelta(hours=72))
+        make_overdue_outcome_patient(other_sector, now=now)
+
+        resp = admin_client.get(
+            reverse("services_portal:censo")
+            + f"?finding={SEM_INTERNACAO_OPTION}&unidade=UTI+SINTETICA"
+        )
+        content = resp.content.decode()
+
+        assert resp.status_code == 200
+        assert match in content
+        assert other_sector not in content
+        assert f"finding={SEM_INTERNACAO_OPTION}" in content
+
+    def test_sem_internacao_query_count_unchanged(self, admin_client):
+        now = timezone.now()
+        make_overdue_outcome_patient("HCAF231", now=now)
+        make_residual_patient("HCAF232", now=now)
+        url = reverse("services_portal:censo")
+
+        with CaptureQueriesContext(connection) as plain_ctx:
+            assert admin_client.get(url).status_code == 200
+        with CaptureQueriesContext(connection) as filtered_ctx:
+            assert (
+                admin_client.get(
+                    url + f"?finding={SEM_INTERNACAO_OPTION}"
+                ).status_code
+                == 200
+            )
+
+        assert _query_count(filtered_ctx) == _query_count(plain_ctx)
+
+    def test_export_applies_sem_internacao_filter_with_wysiwyg_parity(
+        self, admin_client
+    ):
+        now = timezone.now()
+        overdue_outcome = "HCAF241"
+        overdue_sustained = "HCAF242"
+        residual = "HCAF243"
+        healthy = "HCAF244"
+
+        make_overdue_outcome_patient(overdue_outcome, now=now)
+        make_overdue_sustained_patient(overdue_sustained, now=now)
+        make_residual_patient(residual, now=now)
+        make_recent_admission_member(healthy, now=now)
+
+        export = admin_client.get(
+            reverse("services_portal:censo_export_xlsx")
+            + f"?finding={SEM_INTERNACAO_OPTION}"
+        )
+        assert export.status_code == 200
+        assert _xlsx_header_row(export.content) == XLSX_HEADERS
+        assert sorted(_xlsx_registros(export.content)) == sorted(
+            [overdue_outcome, overdue_sustained]
+        )
+
+        # No finding label leaks into the workbook.
+        ws = openpyxl.load_workbook(BytesIO(export.content)).active
+        for row in ws.iter_rows(values_only=True):
+            for value in row:
+                for label, _, _ in EXPECTED.values():
+                    assert value != label
+
+    def test_sem_internacao_empty_match_renders_empty_state_and_valid_export(
+        self, admin_client
+    ):
+        now = timezone.now()
+        make_residual_patient("HCAF251", now=now)
+
+        resp = admin_client.get(
+            reverse("services_portal:censo")
+            + f"?finding={SEM_INTERNACAO_OPTION}"
+        )
+        assert resp.status_code == 200
+        assert CENSO_EMPTY_STATE in resp.content.decode()
+
+        export = admin_client.get(
+            reverse("services_portal:censo_export_xlsx")
+            + f"?finding={SEM_INTERNACAO_OPTION}"
+        )
+        assert export.status_code == 200
+        assert _xlsx_header_row(export.content) == XLSX_HEADERS
+        assert _xlsx_registros(export.content) == []
+
+    def test_anonymous_user_redirected_for_sem_internacao_filter_and_export(
+        self, client: Client
+    ):
+        for route in ("services_portal:censo", "services_portal:censo_export_xlsx"):
+            resp = client.get(
+                reverse(route) + f"?finding={SEM_INTERNACAO_OPTION}"
+            )
+            assert resp.status_code == 302
+            assert "/login/" in resp["Location"]

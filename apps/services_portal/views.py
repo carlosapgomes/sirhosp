@@ -100,6 +100,7 @@ from apps.ingestion.models import (
     IngestionRunStageMetric,
 )
 from apps.ingestion.patient_flow_findings import (
+    CODE_CENSUS_WITHOUT_ADMISSION_OVERDUE,
     CODE_SUSPECTED_LEGACY_RESIDUAL,
     PatientFindingInput,
     build_patient_flow_findings,
@@ -1115,6 +1116,12 @@ def _compute_ingestion_stats() -> dict:
     return _build_filtered_queryset(periodo="24h")["stats"]
 
 
+_CENSO_FINDING_FILTER_CODES: dict[str, str] = {
+    "residual": CODE_SUSPECTED_LEGACY_RESIDUAL,
+    "sem_internacao": CODE_CENSUS_WITHOUT_ADMISSION_OVERDUE,
+}
+
+
 def _build_censo_context(
     request: HttpRequest, include_findings: bool = True
 ) -> dict[str, Any]:
@@ -1130,13 +1137,13 @@ def _build_censo_context(
     ``False`` to skip the classifier cost: the workbook contract has no
     finding column.
 
-    ``finding=residual`` (CRF-S1) restricts the list to patients whose
-    current finding is exactly ``suspected_legacy_residual``; an empty or
-    unrecognized value keeps the full list. The recorte is applied in
-    Python between the finding attach and the ordering, so it costs no
-    extra query and the export stays WYSIWYG (D3): findings are computed
-    whenever ``include_findings`` is true or the residual filter is
-    active.
+    ``finding=residual`` (CRF-S1) and ``finding=sem_internacao`` (HCAF-S2)
+    restrict the list to patients whose current finding matches the mapped
+    code; an empty or unrecognized value keeps the full list. The recorte
+    is applied in Python between the finding attach and the ordering, so it
+    costs no extra query and the export stays WYSIWYG (D3): findings are
+    computed whenever ``include_findings`` is true or a recognized finding
+    filter is active.
 
     Returns a dict with keys:
         page_title, busca, pacientes, total, captured_at,
@@ -1144,6 +1151,7 @@ def _build_censo_context(
         especialidade_filter, finding_filter, ordering.
     """
     finding_filter = request.GET.get("finding", "").strip()
+    target_finding_code = _CENSO_FINDING_FILTER_CODES.get(finding_filter)
 
     latest = CensusSnapshot.objects.aggregate(latest=Max("captured_at"))["latest"]
 
@@ -1276,8 +1284,8 @@ def _build_censo_context(
         })
 
     # ── PFIF-S3: current patient-flow finding per patient (bulk) ─────
-    # The residual filter needs the finding even on the export path.
-    if (include_findings or finding_filter == "residual") and pacientes:
+    # A recognized finding filter needs the finding even on the export path.
+    if (include_findings or target_finding_code is not None) and pacientes:
         finding_map = build_patient_flow_findings(
             [
                 PatientFindingInput(
@@ -1293,12 +1301,12 @@ def _build_censo_context(
         for p in pacientes:
             p["finding"] = finding_map.get(p["prontuario"])
 
-    # ── CRF-S1: residual finding recorte (in memory, pre-ordering) ───
-    if finding_filter == "residual":
+    # ── CRF-S1 / HCAF-S2: finding recorte (in memory, pre-ordering) ──
+    if target_finding_code is not None:
         pacientes = [
             p
             for p in pacientes
-            if p.get("finding") and p["finding"].code == CODE_SUSPECTED_LEGACY_RESIDUAL
+            if p.get("finding") and p["finding"].code == target_finding_code
         ]
 
     # ── Ordering ─────────────────────────────────────────────────────
@@ -1379,7 +1387,7 @@ def censo_export_xlsx(request: HttpRequest) -> HttpResponse:
     from openpyxl.styles import Font
 
     # No finding column in the workbook contract; skip classifier cost
-    # unless the residual filter needs the recorte (WYSIWYG, D3).
+    # unless a finding filter needs the recorte (WYSIWYG, D3).
     context = _build_censo_context(request, include_findings=False)
     pacientes = context["pacientes"]
     captured_at = context["captured_at"]
