@@ -48,12 +48,16 @@ from apps.census.models import (
     OccupancyGroupMeasurement,
     OccupancyMeasurement,
 )
+from apps.census.occupancy import assign_official_group_keys
 from apps.ingestion.models import IngestionRun
 from apps.statistics_reports.events import (
     ENTRY_LABEL_UNIDENTIFIED_ORIGIN,
     QUALITY_AMBIGUOUS_PATIENT_IDENTITY,
     QUALITY_AMBIGUOUS_SECTOR_MAPPING,
     TRANSFER_LABEL_UNIDENTIFIED_ORIGIN,
+    ChainPhotograph,
+    PatientPosition,
+    _derive_between,
     entry_event_label,
     natural_bed_order_key,
 )
@@ -924,6 +928,160 @@ class TestSectorChangeIsOneEvent:
         assert len(entry_events) == 1
         assert exit_events[0].pk == entry_events[0].pk
         assert report.events.filter(record=PATIENT_RECORD).count() == 1
+
+
+@pytest.mark.django_db
+class TestTransientGapOriginPreservation:
+    """Slice 001: preserve last unambiguous origin across transient absence gaps."""
+
+    @staticmethod
+    def _sector_count(
+        report: DailyStatisticsReport, run: IngestionRun, stable_key: str
+    ) -> int:
+        rows = tuple(
+            CensusSnapshot.objects.filter(ingestion_run=run).order_by("pk")
+        )
+        assignment = assign_official_group_keys(
+            measurement=report.measurement,
+            snapshots=rows,
+        )
+        return sum(1 for key in assignment.values() if key == stable_key)
+
+    def _assert_sector_balance(
+        self, report: DailyStatisticsReport, stable_key: str
+    ) -> None:
+        opening = self._sector_count(report, report.opening_run, stable_key)
+        closing = self._sector_count(report, report.closing_run, stable_key)
+        entries = report.events.filter(
+            destination_sector__stable_key=stable_key
+        ).count()
+        exits = report.events.filter(
+            origin_sector__stable_key=stable_key
+        ).count()
+        assert opening + entries - exits == closing
+
+    def test_cross_sector_reappearance_after_gap_preserves_origin_and_interval(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[],
+            closing=[
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+
+        report = _materialize()
+
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.INTERNAL_TRANSFER
+        assert event.origin_sector is not None
+        assert event.origin_sector.stable_key == "GERAL"
+        assert event.destination_sector is not None
+        assert event.destination_sector.stable_key == "EMERGENCIA"
+        assert event.detected_not_before == OPENING_AT
+        assert event.detected_at == CLOSING_AT
+        self._assert_sector_balance(report, "GERAL")
+        self._assert_sector_balance(report, "EMERGENCIA")
+
+    def test_same_sector_reappearance_after_gap_produces_no_phantom_events(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-B",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+
+        report = _materialize()
+
+        _assert_no_sector_event(report, PATIENT_RECORD)
+        self._assert_sector_balance(report, "GERAL")
+
+    def test_reappearance_without_prior_resolved_origin_fails_closed_to_unknown_origin(
+        self, catalog
+    ):
+        runs = _chain(
+            catalog,
+            opening=[],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+        closing_row = CensusSnapshot.objects.get(
+            ingestion_run=runs["closing"], prontuario=PATIENT_RECORD
+        )
+        previous = ChainPhotograph(
+            run=runs["opening"],
+            captured_at=OPENING_AT,
+            positions={},
+            ambiguous_records=frozenset(),
+            incomplete_identity_records=frozenset(),
+        )
+        photograph = ChainPhotograph(
+            run=runs["closing"],
+            captured_at=CLOSING_AT,
+            positions={
+                PATIENT_RECORD: PatientPosition(
+                    stable_key="GERAL", row=closing_row
+                )
+            },
+            ambiguous_records=frozenset(),
+            incomplete_identity_records=frozenset(),
+        )
+
+        derived, codes = _derive_between(
+            previous=previous,
+            photograph=photograph,
+            observed_records=frozenset({PATIENT_RECORD}),
+            identity_tainted=frozenset(),
+            mapping_tainted=frozenset(),
+            origin_policy=DEFAULT_ORIGIN_POLICY,
+            pending_exits={},
+            resolved_origins={},
+        )
+
+        assert codes == set()
+        assert len(derived) == 1
+        event = derived[0]
+        assert event.kind == DailyStatisticsEventKind.INTERNAL_TRANSFER
+        assert event.origin_stable_key is None
+        assert event.destination_stable_key == "GERAL"
+        assert event.detected_not_before == OPENING_AT
+        assert event.detected_at == CLOSING_AT
 
 
 # ---------------------------------------------------------------------------

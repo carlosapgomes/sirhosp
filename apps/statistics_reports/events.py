@@ -734,7 +734,7 @@ def _derive_transitions(
     identity_tainted: set[str] = set()
     mapping_tainted: set[str] = set()
     pending_exits: dict[str, str] = {}
-    resolved_origins: dict[str, str] = {}
+    resolved_origins: dict[str, tuple[ChainPhotograph, PatientPosition]] = {}
     previous: ChainPhotograph | None = None
     for index, photograph in enumerate(chain):
         if photograph.has_unresolved_identity:
@@ -750,6 +750,7 @@ def _derive_transitions(
                 mapping_tainted=frozenset(mapping_tainted),
                 origin_policy=origin_policy,
                 pending_exits=pending_exits,
+                resolved_origins=resolved_origins,
             )
             events.extend(derived)
             quality_codes.update(codes)
@@ -775,7 +776,7 @@ def _derive_transitions(
         )
         resolved_origins.update(
             {
-                record: position.stable_key
+                record: (photograph, position)
                 for record, position in photograph.positions.items()
                 if position.stable_key is not None
                 and record not in identity_tainted
@@ -794,7 +795,7 @@ def _derive_exits(
     evidence: _ExitEvidenceIndex,
     origin_policy_version: str,
     pending_exits: dict[str, str],
-    resolved_origins: Mapping[str, str],
+    resolved_origins: Mapping[str, tuple[ChainPhotograph, PatientPosition]],
 ) -> tuple[list[DetectedEvent], set[str]]:
     """Derive the disappearances one consecutive photograph pair can prove.
 
@@ -828,7 +829,8 @@ def _derive_exits(
             # The immediate position left no official grouping, so the exit
             # falls back to the last unambiguous census sector the chain
             # observed for the record; a chain with none keeps it unknown.
-            prior_key = resolved_origins.get(record)
+            prior = resolved_origins.get(record)
+            prior_key = None if prior is None else prior[1].stable_key
         death = evidence.matching_death(
             record=record,
             not_before=previous.captured_at,
@@ -1060,14 +1062,16 @@ def _derive_between(
     mapping_tainted: frozenset[str],
     origin_policy: OriginPolicy,
     pending_exits: dict[str, str],
+    resolved_origins: Mapping[str, tuple[ChainPhotograph, PatientPosition]],
 ) -> tuple[list[DetectedEvent], set[str]]:
     """Derive the movements one consecutive photograph pair can prove.
 
     Departures, deaths and hospital discharges belong to ``_derive_exits``: a
     patient present in ``previous`` and missing from ``photograph`` produces
-    nothing here. A reappearance after a gap still produces the single
-    ``internal_transfer`` fact with the resolved destination, unless the gap
-    was already classified as a clinical exit of higher precedence.
+    nothing here. A reappearance after a gap uses ``resolved_origins`` to
+    stay silent when returning to the same official grouping or emit a single
+    ``internal_transfer`` carrying both endpoints across sectors, unless the
+    gap was already classified as a clinical exit of higher precedence.
     """
     events: list[DetectedEvent] = []
     quality_codes: set[str] = set()
@@ -1107,19 +1111,27 @@ def _derive_between(
                     # global to the episode, so it is never reinterpreted as a
                     # transfer after the fact.
                     continue
-                # The patient was already inside the hospital, so the arrival
-                # is a transfer whose earlier position cannot be identified.
+                prior = resolved_origins.get(record)
+                if prior is not None:
+                    last_photo, last_pos = prior
+                    if last_pos.stable_key == position.stable_key:
+                        continue
+                    origin_stable_key = last_pos.stable_key
+                    origin_photo = last_photo
+                else:
+                    origin_stable_key = None
+                    origin_photo = previous
                 events.append(
                     _build_event(
                         kind=DailyStatisticsEventKind.INTERNAL_TRANSFER,
                         record=record,
                         position=position,
                         destination_stable_key=position.stable_key,
-                        origin_stable_key=None,
+                        origin_stable_key=origin_stable_key,
                         origin_nature=OriginNature.HOSPITAL_INTERNAL,
                         origin_value="",
                         origin_policy_version=origin_policy.version,
-                        previous=previous,
+                        previous=origin_photo,
                         photograph=photograph,
                     )
                 )

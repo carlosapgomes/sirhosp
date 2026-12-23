@@ -985,10 +985,11 @@ class TestExitPrecedence:
 
         event = _single_event(report, PATIENT_RECORD)
         assert event.kind == DailyStatisticsEventKind.INTERNAL_TRANSFER
-        assert event.origin_sector is None
+        assert event.origin_sector is not None
+        assert event.origin_sector.stable_key == "GERAL"
         assert event.destination_sector is not None
         assert event.destination_sector.stable_key == "EMERGENCIA"
-        assert event.detected_not_before == INTERIOR_AT
+        assert event.detected_not_before == OPENING_AT
         assert event.detected_at == CLOSING_AT
         assert (
             event.sector_attribution == DailyStatisticsSectorAttribution.OBSERVED
@@ -996,6 +997,74 @@ class TestExitPrecedence:
         assert not report.events.filter(
             record=PATIENT_RECORD,
             kind=DailyStatisticsEventKind.UNCLASSIFIED_DEPARTURE,
+        ).exists()
+
+    def test_death_wins_over_same_sector_reappearance(self, catalog):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+        _death(obito_em=_bahia(DAY, 6, 0), data_obito="15/09/2026 06:00:00")
+
+        report = _report_of()
+
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.DEATH
+        assert event.occurred_at == _bahia(DAY, 6, 0)
+        assert not report.events.filter(
+            record=PATIENT_RECORD,
+            kind=DailyStatisticsEventKind.INTERNAL_TRANSFER,
+        ).exists()
+
+    def test_effective_discharge_wins_over_same_sector_reappearance(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+        _discharge(saida_em=_bahia(DAY, 6, 0))
+
+        report = _report_of()
+
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.HOSPITAL_DISCHARGE
+        assert event.occurred_at == _bahia(DAY, 6, 0)
+        assert not report.events.filter(
+            record=PATIENT_RECORD,
+            kind=DailyStatisticsEventKind.INTERNAL_TRANSFER,
         ).exists()
 
 
@@ -1225,10 +1294,11 @@ class TestTransferConfirmation:
 
         event = _single_event(report, PATIENT_RECORD)
         assert event.kind == DailyStatisticsEventKind.INTERNAL_TRANSFER
-        assert event.origin_sector is None
+        assert event.origin_sector is not None
+        assert event.origin_sector.stable_key == "GERAL"
         assert event.destination_sector is not None
         assert event.destination_sector.stable_key == "EMERGENCIA"
-        assert event.detected_not_before == INTERIOR_AT
+        assert event.detected_not_before == OPENING_AT
         assert event.detected_at == CLOSING_AT
         assert not report.events.filter(
             record=PATIENT_RECORD,
