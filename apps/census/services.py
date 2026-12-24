@@ -7,15 +7,17 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Sequence
 from datetime import date as Date
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Count, Max
 from django.utils import timezone
 
 from apps.census.models import (
@@ -259,6 +261,139 @@ def validate_snapshot_completeness(snapshots_qs) -> dict:
         "minimum_required_sectors": MINIMUM_CENSUS_SECTORS,
         "completeness_status": "accepted" if accepted else "rejected",
     }
+
+
+CENSUS_ANOMALY_MAX_INFLATION_RATIO: float = 0.12
+"""Maximum relative row-count growth above rolling baseline before rejection."""
+
+CENSUS_ANOMALY_MIN_EXCESS_ROWS: int = 80
+"""Minimum absolute excess rows above rolling baseline required to reject."""
+
+CENSUS_ANOMALY_MIN_BASELINE_RUNS: int = 3
+"""Minimum accepted prior runs required before enforcing anomaly rejection."""
+
+CENSUS_ANOMALY_BASELINE_LIMIT: int = 10
+"""Maximum number of recent accepted runs used for the rolling baseline."""
+
+
+def validate_census_row_count_anomaly(
+    *,
+    row_count: int,
+    baseline_row_counts: Sequence[int],
+    max_inflation_ratio: float = CENSUS_ANOMALY_MAX_INFLATION_RATIO,
+    min_excess_rows: int = CENSUS_ANOMALY_MIN_EXCESS_ROWS,
+    min_baseline_runs: int = CENSUS_ANOMALY_MIN_BASELINE_RUNS,
+) -> dict[str, object]:
+    """Check whether a census row count is anomalously inflated vs baseline.
+
+    Accepts with ``"insufficient_baseline"`` when fewer than
+    ``min_baseline_runs`` baseline runs exist or the rolling median is ``<= 0``.
+    Rejects with ``"rejected_inflated"`` only when both
+    ``inflation_ratio > max_inflation_ratio`` and ``excess_rows >
+    min_excess_rows`` hold.
+    """
+    baseline_count = len(baseline_row_counts)
+    if baseline_count < min_baseline_runs:
+        return {
+            "accepted": True,
+            "anomaly_status": "insufficient_baseline",
+            "row_count": row_count,
+            "baseline_run_count": baseline_count,
+            "baseline_median_row_count": None,
+            "excess_rows": None,
+            "inflation_ratio": None,
+        }
+
+    baseline_median = float(median(baseline_row_counts))
+    if baseline_median <= 0:
+        return {
+            "accepted": True,
+            "anomaly_status": "insufficient_baseline",
+            "row_count": row_count,
+            "baseline_run_count": baseline_count,
+            "baseline_median_row_count": baseline_median,
+            "excess_rows": None,
+            "inflation_ratio": None,
+        }
+
+    excess_rows = row_count - baseline_median
+    inflation_ratio = excess_rows / baseline_median
+    rejected = (
+        inflation_ratio > max_inflation_ratio
+        and excess_rows > min_excess_rows
+    )
+    return {
+        "accepted": not rejected,
+        "anomaly_status": "rejected_inflated" if rejected else "accepted",
+        "row_count": row_count,
+        "baseline_run_count": baseline_count,
+        "baseline_median_row_count": baseline_median,
+        "excess_rows": excess_rows,
+        "inflation_ratio": inflation_ratio,
+    }
+
+
+def recent_accepted_census_row_counts(
+    *,
+    before: datetime,
+    exclude_run_id: int | None = None,
+    limit: int = CENSUS_ANOMALY_BASELINE_LIMIT,
+) -> list[int]:
+    """Return snapshot row counts for up to ``limit`` recent complete runs.
+
+    Considers only ``succeeded`` ``census_extraction`` runs with
+    ``finished_at < before`` (excluding ``exclude_run_id``), skipping empty runs
+    and runs below ``MINIMUM_CENSUS_SECTORS`` distinct non-empty sectors.
+    """
+    if limit <= 0:
+        return []
+
+    candidates = IngestionRun.objects.filter(
+        intent="census_extraction",
+        status="succeeded",
+        finished_at__isnull=False,
+        finished_at__lt=before,
+    )
+    if exclude_run_id is not None:
+        candidates = candidates.exclude(pk=exclude_run_id)
+    candidates = (
+        candidates.annotate(snapshot_count=Count("census_snapshots"))
+        .filter(snapshot_count__gt=0)
+        .order_by("-finished_at", "-pk")
+    )
+
+    counts: list[int] = []
+    batch_size = max(limit * 2, 20)
+    offset = 0
+    while len(counts) < limit:
+        batch_ids = list(
+            candidates.values_list("pk", flat=True)[offset : offset + batch_size]
+        )
+        if not batch_ids:
+            break
+        offset += len(batch_ids)
+
+        aggregates = (
+            CensusSnapshot.objects.filter(ingestion_run_id__in=batch_ids)
+            .values("ingestion_run_id", "setor")
+            .annotate(sector_rows=Count("pk"))
+        )
+        sectors_by_run: dict[int, set[str]] = {}
+        rows_by_run: dict[int, int] = {}
+        for entry in aggregates:
+            run_id: int = entry["ingestion_run_id"]
+            rows_by_run[run_id] = rows_by_run.get(run_id, 0) + entry["sector_rows"]
+            cleaned_sector = (entry["setor"] or "").strip()
+            if cleaned_sector:
+                sectors_by_run.setdefault(run_id, set()).add(cleaned_sector)
+
+        for run_id in batch_ids:
+            if len(sectors_by_run.get(run_id, ())) >= MINIMUM_CENSUS_SECTORS:
+                counts.append(rows_by_run[run_id])
+                if len(counts) == limit:
+                    break
+
+    return counts
 
 
 def resolve_single_census_run(snapshots_qs) -> int | None:

@@ -43,6 +43,7 @@ from apps.census.models import (
 )
 from apps.census.occupancy import OccupancyMaterializationError
 from apps.ingestion.models import IngestionRun
+from apps.statistics_reports.events import derive_report_events
 from apps.statistics_reports.materialization import (
     DateBeforeActivationError,
     IncompleteStatisticalDayError,
@@ -54,7 +55,10 @@ from apps.statistics_reports.models import (
     DailyStatisticsReportStatus,
     DailyStatisticsSector,
 )
-from apps.statistics_reports.selection import QUALITY_MISSING_ANCHOR
+from apps.statistics_reports.selection import (
+    QUALITY_MISSING_ANCHOR,
+    select_daily_statistics_window,
+)
 
 BAHIA_TZ = ZoneInfo("America/Bahia")
 
@@ -1290,3 +1294,190 @@ class TestActivationBoundary:
         assert outcome.created is True
         assert outcome.report.local_date == DAY
         assert outcome.report.activation_date == DAY
+
+
+# ---------------------------------------------------------------------------
+# Row-count inflation anomaly guard (selection.py & events.py)
+# ---------------------------------------------------------------------------
+
+
+def _padded_lines(
+    *,
+    base: list[_CensusLine],
+    target_row_count: int,
+    extra_patients: tuple[tuple[str, str], ...] = (),
+) -> list[_CensusLine]:
+    """Build a complete >= 41-sector line list padded to ``target_row_count``."""
+    lines = list(base)
+    for idx, (record, name) in enumerate(extra_patients):
+        lines.append(
+            _CensusLine(
+                code="900",
+                sector="SETOR SINTETICO 900",
+                bed=f"900-X{idx}",
+                record=record,
+                name=name,
+                specialty="CLI",
+            )
+        )
+    padding_needed = target_row_count - len(lines)
+    assert padding_needed >= 0
+    for idx in range(padding_needed):
+        lines.append(
+            _CensusLine(
+                code="900",
+                sector="SETOR SINTETICO 900",
+                bed=f"900-PAD-{idx:04d}",
+                status=BedStatus.EMPTY,
+            )
+        )
+    return lines
+
+
+def _seed_baseline_runs(
+    catalog: CapacityCatalogVersion,
+    *,
+    before: datetime,
+    row_counts: tuple[int, ...] = (805, 810, 815),
+) -> list[IngestionRun]:
+    """Create complete accepted baseline census runs strictly before ``before``."""
+    runs: list[IngestionRun] = []
+    for idx, count in enumerate(row_counts):
+        finished = before - timedelta(hours=len(row_counts) - idx + 1)
+        runs.append(
+            _accepted_census(
+                catalog=catalog,
+                started_at=finished - timedelta(minutes=20),
+                finished_at=finished,
+                lines=_padded_lines(base=_base_lines(), target_row_count=count),
+            )
+        )
+    return runs
+
+
+@pytest.mark.django_db
+class TestCensusRowCountInflationGuardInStatistics:
+    """R4: inflated historical photographs are excluded by selection & events."""
+
+    def test_inflated_closing_photograph_is_excluded_by_selection(
+        self, catalog
+    ):
+        _seed_baseline_runs(catalog, before=_bahia(PREVIOUS_DAY, 22, 0))
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(PREVIOUS_DAY, 23, 30),
+            finished_at=_bahia(DAY, 0, 30),
+            lines=_padded_lines(base=_base_lines(), target_row_count=810),
+        )
+        # Inflated closing photograph (810 -> 1009, +199 rows / +24.6%)
+        inflated_closing = _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 21, 0),
+            finished_at=_bahia(DAY, 21, 30),
+            lines=_padded_lines(
+                base=_base_lines() + _closing_lines(),
+                target_row_count=1009,
+            ),
+        )
+
+        window = select_daily_statistics_window(DAY)
+        assert window.closing is None
+        assert "missing_accepted_closing_census" in window.incomplete_reasons
+
+        with pytest.raises(IncompleteStatisticalDayError):
+            materialize_daily_statistics(
+                local_date=DAY, activation_date=ACTIVATION
+            )
+        assert DailyStatisticsReport.objects.count() == 0
+        assert inflated_closing.pk is not None
+
+    def test_inflated_opening_photograph_is_excluded_by_selection(
+        self, catalog
+    ):
+        _seed_baseline_runs(catalog, before=_bahia(DAY, 0, 0))
+        # Inflated opening photograph at 00:30 (1009 rows)
+        inflated_opening = _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 0, 10),
+            finished_at=_bahia(DAY, 0, 30),
+            lines=_padded_lines(base=_base_lines(), target_row_count=1009),
+        )
+        # Valid opening photograph at 02:00 (812 rows)
+        valid_opening = _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 1, 30),
+            finished_at=_bahia(DAY, 2, 0),
+            lines=_padded_lines(base=_base_lines(), target_row_count=812),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 21, 0),
+            finished_at=_bahia(DAY, 21, 30),
+            lines=_padded_lines(
+                base=_base_lines() + _closing_lines(),
+                target_row_count=814,
+            ),
+        )
+
+        window = select_daily_statistics_window(DAY)
+        assert window.opening is not None
+        assert window.opening.run.pk == valid_opening.pk
+        assert window.opening.run.pk != inflated_opening.pk
+
+    def test_inflated_interior_photograph_is_excluded_by_events_on_rematerialization(
+        self, catalog
+    ):
+        _seed_baseline_runs(catalog, before=_bahia(PREVIOUS_DAY, 22, 0))
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(PREVIOUS_DAY, 23, 30),
+            finished_at=_bahia(DAY, 0, 30),
+            lines=_padded_lines(base=_base_lines(), target_row_count=810),
+        )
+        # Already-persisted inflated interior photograph carrying a phantom
+        # patient that must never enter the comparison chain.
+        inflated_interior = _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 11, 30),
+            finished_at=_bahia(DAY, 12, 0),
+            lines=_padded_lines(
+                base=_base_lines(),
+                target_row_count=1009,
+                extra_patients=(("999001", "PACIENTE FANTASMA INFLADO"),),
+            ),
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 21, 0),
+            finished_at=_bahia(DAY, 21, 30),
+            lines=_padded_lines(
+                base=_base_lines(),
+                target_row_count=811,
+            ),
+        )
+
+        window = select_daily_statistics_window(DAY)
+        derivation = derive_report_events(window=window)
+        chain_run_ids = [photo.run.pk for photo in derivation.chain]
+        assert inflated_interior.pk not in chain_run_ids
+        assert all(ev.record != "999001" for ev in derivation.events)
+
+        outcome = materialize_daily_statistics(
+            local_date=DAY, activation_date=ACTIVATION
+        )
+        assert not outcome.report.events.filter(record="999001").exists()
+
+        # Simulate a prior revision materialized before the anomaly guard was
+        # active; re-materialization produces a clean READY revision excluding
+        # the inflated interior photograph.
+        DailyStatisticsReport.objects.filter(pk=outcome.report.pk).update(
+            source_fingerprint="0" * 64
+        )
+        rematerialized = materialize_daily_statistics(
+            local_date=DAY, activation_date=ACTIVATION
+        )
+        assert rematerialized.created is True
+        assert rematerialized.report.revision == 2
+        assert not rematerialized.report.events.filter(
+            record="999001"
+        ).exists()

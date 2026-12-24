@@ -41,7 +41,9 @@ from django.db.models import QuerySet
 
 from apps.census.models import CensusSnapshot, OccupancyMeasurement
 from apps.census.services import (
+    recent_accepted_census_row_counts,
     resolve_single_census_run,
+    validate_census_row_count_anomaly,
     validate_snapshot_completeness,
 )
 from apps.ingestion.models import IngestionRun
@@ -494,15 +496,16 @@ def _previous_substituted_closing(
     return candidate
 
 
-def _accepted_census(run: IngestionRun) -> AcceptedCensus | None:
-    """Accept ``run`` as a census photograph, or return ``None``.
+def accepted_photograph_queryset(
+    run: IngestionRun,
+) -> QuerySet[CensusSnapshot] | None:
+    """Return the validated snapshot queryset of ``run``, or ``None``.
 
-    Acceptance requires one complete snapshot photograph whose rows all belong
-    to this exact execution and the exact official occupancy measurement of the
-    same run. A measurement of another census is never reused.
+    Enforces single capture instant, sector coverage completeness, unique run
+    provenance, and the rolling-baseline row-count inflation guard.
     """
     captured_at = _unique_capture_instant(run)
-    if captured_at is None:
+    if captured_at is None or run.finished_at is None:
         return None
 
     photograph = CensusSnapshot.objects.filter(captured_at=captured_at)
@@ -510,6 +513,30 @@ def _accepted_census(run: IngestionRun) -> AcceptedCensus | None:
     if not coverage["accepted"]:
         return None
     if resolve_single_census_run(photograph) != run.pk:
+        return None
+
+    baseline_row_counts = recent_accepted_census_row_counts(
+        before=run.finished_at,
+        exclude_run_id=run.pk,
+    )
+    if not validate_census_row_count_anomaly(
+        row_count=coverage["row_count"],
+        baseline_row_counts=baseline_row_counts,
+    )["accepted"]:
+        return None
+
+    return photograph
+
+
+def _accepted_census(run: IngestionRun) -> AcceptedCensus | None:
+    """Accept ``run`` as a census photograph, or return ``None``.
+
+    Acceptance requires one complete snapshot photograph whose rows all belong
+    to this exact execution, pass the row-count anomaly guard, and resolve the
+    exact official occupancy measurement of the same run. A measurement of
+    another census is never reused.
+    """
+    if accepted_photograph_queryset(run) is None:
         return None
 
     measurement = OccupancyMeasurement.objects.filter(

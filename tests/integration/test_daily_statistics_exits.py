@@ -1376,6 +1376,100 @@ class TestTransferConfirmation:
         assert _events(report, PATIENT_RECORD) == []
         assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
 
+    def test_unambiguous_absence_after_ambiguous_photograph_derives_exit_from_last_unambiguous(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+            ],
+            closing=[],
+        )
+
+        report = _report_of()
+
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        assert not report.events.filter(detected_at=INTERIOR_AT).exists()
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.UNCLASSIFIED_DEPARTURE
+        assert event.origin_sector is not None
+        assert event.origin_sector.stable_key == "GERAL"
+        assert event.destination_sector is None
+        assert event.detected_not_before == OPENING_AT
+        assert event.detected_at == CLOSING_AT
+        assert (
+            event.sector_attribution
+            == DailyStatisticsSectorAttribution.INFERRED_LAST_CENSUS
+        )
+
+    def test_exit_before_ambiguous_photograph_is_not_double_counted_on_later_absence(
+        self, catalog
+    ):
+        later_interior_at = _bahia(DAY, 16, 0)
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[],
+            closing=[],
+        )
+        _accepted_census(
+            catalog=catalog,
+            started_at=_bahia(DAY, 15, 30),
+            finished_at=later_interior_at,
+            lines=_base_lines()
+            + [
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+            ],
+        )
+
+        report = _report_of()
+
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.UNCLASSIFIED_DEPARTURE
+        assert event.origin_sector is not None
+        assert event.origin_sector.stable_key == "GERAL"
+        assert event.detected_not_before == OPENING_AT
+        assert event.detected_at == INTERIOR_AT
+
 
 # ---------------------------------------------------------------------------
 # R6/R7 - automatic revisions and untouched clinical sources

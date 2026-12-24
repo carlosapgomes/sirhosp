@@ -21,9 +21,12 @@ photograph can prove:
 - a bed-only change inside one official grouping produces no sector event;
 - absent or conflicting patient identity and an unresolvable official
   grouping fail closed: no fact is invented for them and the report keeps the
-  gap as an explicit quality code. Both ambiguities are chain-wide: a record
-  whose identity conflicted, or whose position never resolved to an official
-  grouping, is never used by a later photograph to invent a movement.
+  gap as an explicit quality code. Sector grouping ambiguity is chain-wide (a
+  record whose position never resolved to an official grouping is never used by
+  a later photograph to invent a transfer), while patient identity ambiguity is
+  scoped to the ambiguous photograph itself so subsequent unambiguous
+  observations resume deriving transitions from the last unambiguous position
+  (and closing-photograph ambiguity remains fail-closed).
 
 One exit episode is classified once, at the pair that observed the
 disappearance, and that single classification covers the whole gap: a later
@@ -67,10 +70,6 @@ from apps.census.occupancy import (
     assign_official_group_keys,
     resolve_exact_measurement,
 )
-from apps.census.services import (
-    resolve_single_census_run,
-    validate_snapshot_completeness,
-)
 from apps.deaths.models import DeathRecord
 from apps.discharges.models import DischargeRecord
 from apps.ingestion.models import IngestionRun
@@ -89,6 +88,7 @@ from apps.statistics_reports.selection import (
     CENSUS_RUN_INTENT,
     AcceptedCensus,
     DailyStatisticsWindow,
+    accepted_photograph_queryset,
 )
 
 ENTRY_LABEL_UNIDENTIFIED_ORIGIN = "Entrada no setor — origem não identificada"
@@ -243,11 +243,6 @@ class ChainPhotograph:
             for record in self.incomplete_identity_records
             if record is not None
         )
-
-    @property
-    def observed_records(self) -> frozenset[str]:
-        """Every source record this photograph observed, ambiguous or not."""
-        return frozenset(self.positions) | self.ambiguous_records
 
 
 @dataclass(frozen=True)
@@ -570,39 +565,18 @@ def _interior_photographs(
 def _accepted_census(run: IngestionRun) -> AcceptedCensus | None:
     """Accept ``run`` as a census photograph, or return ``None``.
 
-    The acceptance contract lives in the read-only window selector; this
-    module restates only the combination of the same public predicates
-    (complete single-instant snapshot coverage, unique provenance and the exact
-    official measurement of that run) for the photographs strictly inside the
-    selected boundaries.
+    Delegates photograph validation (single-instant snapshot coverage, unique
+    provenance, and row-count anomaly guard) to the window selector contract
+    and resolves the exact official measurement with prefetched catalog groups.
     """
-    captured_at = _unique_capture_instant(run)
-    if captured_at is None:
-        return None
-
-    photograph = CensusSnapshot.objects.filter(captured_at=captured_at)
-    if not validate_snapshot_completeness(photograph)["accepted"]:
-        return None
-    if resolve_single_census_run(photograph) != run.pk:
+    photograph = accepted_photograph_queryset(run)
+    if photograph is None:
         return None
 
     measurement = resolve_exact_measurement(photograph)
     if measurement is None:
         return None
     return AcceptedCensus(run=run, measurement=measurement)
-
-
-def _unique_capture_instant(run: IngestionRun) -> datetime | None:
-    """Single snapshot instant of ``run``, or ``None`` when ambiguous."""
-    instants = set(
-        CensusSnapshot.objects.filter(ingestion_run_id=run.pk)
-        .order_by()
-        .values_list("captured_at", flat=True)
-        .distinct()
-    )
-    if len(instants) != 1:
-        return None
-    return instants.pop()
 
 
 def _photograph(
@@ -717,11 +691,12 @@ def _derive_transitions(
 ) -> tuple[list[DetectedEvent], set[str]]:
     """Compare consecutive photographs and derive their detected movements.
 
-    Identity and grouping ambiguity are chain-wide: a record whose identity
-    conflicted or was incomplete, and a record whose position never resolved to
-    an official grouping, keep that taint for every later photograph. A
-    reappearance after a gap can therefore never be read as a movement derived
-    from evidence the chain already distrusted.
+    Identity ambiguity is scoped to the photograph where it occurred: an
+    ambiguous observation records ``QUALITY_AMBIGUOUS_PATIENT_IDENTITY`` and
+    skips emitting transitions or updating ``last_unambiguous`` on that
+    photograph, allowing the next unambiguous observation (or absence) to
+    resume from ``last_unambiguous`` (or as a fresh entry when never
+    unambiguously observed before). Grouping ambiguity remains chain-wide.
 
     Each disappearance is classified once, at the pair that observed it, and
     the classification is kept until the record reappears: an episode explained
@@ -731,10 +706,10 @@ def _derive_transitions(
     events: list[DetectedEvent] = []
     quality_codes: set[str] = set()
     observed_records: set[str] = set()
-    identity_tainted: set[str] = set()
     mapping_tainted: set[str] = set()
     pending_exits: dict[str, str] = {}
-    resolved_origins: dict[str, tuple[ChainPhotograph, PatientPosition]] = {}
+    last_unambiguous: dict[str, tuple[ChainPhotograph, PatientPosition]] = {}
+    last_positions: dict[str, tuple[ChainPhotograph, PatientPosition]] = {}
     previous: ChainPhotograph | None = None
     for index, photograph in enumerate(chain):
         if photograph.has_unresolved_identity:
@@ -746,11 +721,11 @@ def _derive_transitions(
                 previous=previous,
                 photograph=photograph,
                 observed_records=frozenset(observed_records),
-                identity_tainted=frozenset(identity_tainted),
+                identity_tainted=photograph.identity_tainted_records,
                 mapping_tainted=frozenset(mapping_tainted),
                 origin_policy=origin_policy,
                 pending_exits=pending_exits,
-                resolved_origins=resolved_origins,
+                resolved_origins=last_unambiguous,
             )
             events.extend(derived)
             quality_codes.update(codes)
@@ -758,28 +733,32 @@ def _derive_transitions(
                 previous=previous,
                 photograph=photograph,
                 later=chain[index + 1 :],
-                identity_tainted=frozenset(identity_tainted)
-                | photograph.identity_tainted_records,
+                identity_tainted=photograph.identity_tainted_records,
                 evidence=evidence,
                 origin_policy_version=origin_policy.version,
                 pending_exits=pending_exits,
-                resolved_origins=resolved_origins,
+                resolved_origins=last_unambiguous,
+                last_positions=last_positions,
             )
             events.extend(derived)
             quality_codes.update(codes)
-        observed_records.update(photograph.observed_records)
-        identity_tainted.update(photograph.identity_tainted_records)
+        observed_records.update(photograph.positions)
         mapping_tainted.update(
             record
             for record, position in photograph.positions.items()
             if position.stable_key is None
         )
-        resolved_origins.update(
+        last_positions.update(
+            {
+                record: (photograph, position)
+                for record, position in photograph.positions.items()
+            }
+        )
+        last_unambiguous.update(
             {
                 record: (photograph, position)
                 for record, position in photograph.positions.items()
                 if position.stable_key is not None
-                and record not in identity_tainted
             }
         )
         previous = photograph
@@ -796,18 +775,21 @@ def _derive_exits(
     origin_policy_version: str,
     pending_exits: dict[str, str],
     resolved_origins: Mapping[str, tuple[ChainPhotograph, PatientPosition]],
+    last_positions: Mapping[str, tuple[ChainPhotograph, PatientPosition]],
 ) -> tuple[list[DetectedEvent], set[str]]:
     """Derive the disappearances one consecutive photograph pair can prove.
 
-    A record present in ``previous`` and missing from ``photograph`` left a
-    sector: the pair proves the exit, never its cause. The cause is classified
-    with the global precedence of the episode -- death, effective hospital
-    discharge, transfer confirmed by a later reappearance, then an unclassified
-    departure -- and the whole gap keeps that single classification, so a later
-    reappearance can neither duplicate nor reclassify it. A record whose
-    identity the chain already distrusted produces no exit at all, and a
-    transfer whose origin never resolved to an official grouping is withheld
-    with explicit quality instead of inventing an endpoint.
+    A record present in ``previous`` (or ambiguously observed on ``previous``
+    after an earlier unambiguous observation that has not yet exited) and
+    unambiguously absent from ``photograph`` left a sector: the pair proves
+    the exit, never its cause. The cause is classified with the global
+    precedence of the episode -- death, effective hospital discharge, transfer
+    confirmed by a later reappearance, then an unclassified departure -- and
+    the whole gap keeps that single classification, so a later reappearance can
+    neither duplicate nor reclassify it. A record whose identity is ambiguous
+    on ``photograph`` produces no exit on ``photograph``, and a transfer whose
+    origin never resolved to an official grouping is withheld with explicit
+    quality instead of inventing an endpoint.
 
     The origin sector of an exit is the last unambiguous census sector the
     chain observed for the record: the immediate previous position when it
@@ -817,13 +799,25 @@ def _derive_exits(
     """
     events: list[DetectedEvent] = []
     quality_codes: set[str] = set()
-    covered_dates = _covered_local_dates(
-        not_before=previous.captured_at,
-        at=photograph.captured_at,
-    )
-    for record, position in previous.positions.items():
+    exit_candidates: list[tuple[str, ChainPhotograph, PatientPosition]] = [
+        (record, previous, position)
+        for record, position in previous.positions.items()
+    ]
+    for record in sorted(previous.identity_tainted_records):
+        if record in previous.positions or record in pending_exits:
+            continue
+        prior_entry = last_positions.get(record)
+        if prior_entry is not None:
+            origin_photo, origin_pos = prior_entry
+            exit_candidates.append((record, origin_photo, origin_pos))
+
+    for record, origin_photo, position in exit_candidates:
         if record in photograph.positions or record in identity_tainted:
             continue
+        covered_dates = _covered_local_dates(
+            not_before=origin_photo.captured_at,
+            at=photograph.captured_at,
+        )
         prior_key = position.stable_key
         if prior_key is None:
             # The immediate position left no official grouping, so the exit
@@ -833,7 +827,7 @@ def _derive_exits(
             prior_key = None if prior is None else prior[1].stable_key
         death = evidence.matching_death(
             record=record,
-            not_before=previous.captured_at,
+            not_before=origin_photo.captured_at,
             at=photograph.captured_at,
             covered_dates=covered_dates,
         )
@@ -854,7 +848,7 @@ def _derive_exits(
                         origin_stable_key=prior_key
                     ),
                     evidence=death,
-                    previous=previous,
+                    previous=origin_photo,
                     photograph=photograph,
                 )
             )
@@ -863,7 +857,7 @@ def _derive_exits(
 
         discharge = evidence.matching_discharge(
             record=record,
-            not_before=previous.captured_at,
+            not_before=origin_photo.captured_at,
             at=photograph.captured_at,
         )
         if discharge is not None:
@@ -883,7 +877,7 @@ def _derive_exits(
                         origin_stable_key=prior_key
                     ),
                     evidence=discharge,
-                    previous=previous,
+                    previous=origin_photo,
                     photograph=photograph,
                 )
             )
@@ -919,7 +913,7 @@ def _derive_exits(
                         origin_stable_key=prior_key
                     ),
                     evidence=None,
-                    previous=previous,
+                    previous=origin_photo,
                     photograph=photograph,
                 )
             )
@@ -941,10 +935,11 @@ def _derive_exits(
                     origin_stable_key=prior_key
                 ),
                 evidence=None,
-                previous=previous,
+                previous=origin_photo,
                 photograph=photograph,
             )
         )
+        pending_exits[record] = DailyStatisticsEventKind.UNCLASSIFIED_DEPARTURE
     return events, quality_codes
 
 
@@ -1077,12 +1072,12 @@ def _derive_between(
     quality_codes: set[str] = set()
     for record, position in photograph.positions.items():
         if record in identity_tainted:
-            # The chain already holds a contradictory or incomplete identity
-            # for this record: no movement is asserted from an identity that
-            # cannot be trusted, not even after it reappears.
+            # This photograph observed a contradictory or incomplete identity
+            # for this record: fail closed on this photograph.
             quality_codes.add(QUALITY_AMBIGUOUS_PATIENT_IDENTITY)
             continue
 
+        pending_exit = pending_exits.pop(record, None)
         previous_position = previous.positions.get(record)
         previous_key = (
             None if previous_position is None else previous_position.stable_key
@@ -1105,7 +1100,7 @@ def _derive_between(
                     # is invented from it.
                     quality_codes.add(QUALITY_AMBIGUOUS_SECTOR_MAPPING)
                     continue
-                if pending_exits.pop(record, None) in _CLINICAL_EXIT_KINDS:
+                if pending_exit in _CLINICAL_EXIT_KINDS:
                     # The gap is already represented by the death or effective
                     # discharge that explained the disappearance: precedence is
                     # global to the episode, so it is never reinterpreted as a

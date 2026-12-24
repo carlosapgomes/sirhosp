@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import tempfile
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from django.core.management.base import BaseCommand
 from django.db import transaction
@@ -15,8 +16,10 @@ from apps.census.services import (
     CensusTransportError,
     load_census_extraction_summary,
     parse_census_csv,
+    recent_accepted_census_row_counts,
     validate_census_completeness,
     validate_census_extraction_summary,
+    validate_census_row_count_anomaly,
 )
 from apps.ingestion.extractors.subprocess_utils import (
     SubprocessTimeoutError,
@@ -228,8 +231,59 @@ class Command(BaseCommand):
                     run.save()
                     sys.exit(1)
 
-                # Bulk create CensusSnapshot rows
+                # -- Row-count inflation anomaly guard -----------------
                 captured_at = timezone.now()
+                baseline_row_counts = recent_accepted_census_row_counts(
+                    before=captured_at,
+                    exclude_run_id=run.pk,
+                )
+                anomaly = validate_census_row_count_anomaly(
+                    row_count=len(parsed_rows),
+                    baseline_row_counts=baseline_row_counts,
+                )
+                bahia_tz = ZoneInfo("America/Bahia")
+                start_ts = run.processing_started_at or run.started_at
+                crossed_local_midnight = (
+                    timezone.localtime(start_ts, bahia_tz).date()
+                    != timezone.localtime(captured_at, bahia_tz).date()
+                )
+                if not anomaly["accepted"]:
+                    ratio = anomaly["inflation_ratio"]
+                    ratio_text = (
+                        f"{ratio:.4f}"
+                        if isinstance(ratio, (int, float))
+                        else str(ratio)
+                    )
+                    err_msg = (
+                        "Census extraction anomalous row count: "
+                        f"{anomaly['row_count']} rows vs baseline median "
+                        f"{anomaly['baseline_median_row_count']} "
+                        f"(inflation_ratio={ratio_text}, "
+                        f"status={anomaly['anomaly_status']}). "
+                        "No snapshots persisted."
+                    )
+                    self.stderr.write(err_msg)
+                    self._record_stage(
+                        run=run,
+                        stage_name="census_persistence",
+                        status="failed",
+                        started_at=persist_stage_start,
+                        details_json={
+                            **completeness,
+                            **validated_summary,
+                            **anomaly,
+                            "crossed_local_midnight": crossed_local_midnight,
+                        },
+                    )
+                    run.status = "failed"
+                    run.error_message = err_msg
+                    run.finished_at = timezone.now()
+                    run.failure_reason = "invalid_payload"
+                    run.timed_out = False
+                    run.save()
+                    sys.exit(1)
+
+                # Bulk create CensusSnapshot rows
                 snapshots = [
                     CensusSnapshot(
                         captured_at=captured_at,
@@ -258,6 +312,8 @@ class Command(BaseCommand):
                 accepted_details = {
                     **completeness,
                     **validated_summary,
+                    **anomaly,
+                    "crossed_local_midnight": crossed_local_midnight,
                     "rows_persisted": len(snapshots),
                 }
 

@@ -930,35 +930,36 @@ class TestSectorChangeIsOneEvent:
         assert report.events.filter(record=PATIENT_RECORD).count() == 1
 
 
+def _sector_count(
+    report: DailyStatisticsReport, run: IngestionRun, stable_key: str
+) -> int:
+    rows = tuple(
+        CensusSnapshot.objects.filter(ingestion_run=run).order_by("pk")
+    )
+    assignment = assign_official_group_keys(
+        measurement=report.measurement,
+        snapshots=rows,
+    )
+    return sum(1 for key in assignment.values() if key == stable_key)
+
+
+def _assert_sector_balance(
+    report: DailyStatisticsReport, stable_key: str
+) -> None:
+    opening = _sector_count(report, report.opening_run, stable_key)
+    closing = _sector_count(report, report.closing_run, stable_key)
+    entries = report.events.filter(
+        destination_sector__stable_key=stable_key
+    ).count()
+    exits = report.events.filter(
+        origin_sector__stable_key=stable_key
+    ).count()
+    assert opening + entries - exits == closing
+
+
 @pytest.mark.django_db
 class TestTransientGapOriginPreservation:
     """Slice 001: preserve last unambiguous origin across transient absence gaps."""
-
-    @staticmethod
-    def _sector_count(
-        report: DailyStatisticsReport, run: IngestionRun, stable_key: str
-    ) -> int:
-        rows = tuple(
-            CensusSnapshot.objects.filter(ingestion_run=run).order_by("pk")
-        )
-        assignment = assign_official_group_keys(
-            measurement=report.measurement,
-            snapshots=rows,
-        )
-        return sum(1 for key in assignment.values() if key == stable_key)
-
-    def _assert_sector_balance(
-        self, report: DailyStatisticsReport, stable_key: str
-    ) -> None:
-        opening = self._sector_count(report, report.opening_run, stable_key)
-        closing = self._sector_count(report, report.closing_run, stable_key)
-        entries = report.events.filter(
-            destination_sector__stable_key=stable_key
-        ).count()
-        exits = report.events.filter(
-            origin_sector__stable_key=stable_key
-        ).count()
-        assert opening + entries - exits == closing
 
     def test_cross_sector_reappearance_after_gap_preserves_origin_and_interval(
         self, catalog
@@ -994,8 +995,8 @@ class TestTransientGapOriginPreservation:
         assert event.destination_sector.stable_key == "EMERGENCIA"
         assert event.detected_not_before == OPENING_AT
         assert event.detected_at == CLOSING_AT
-        self._assert_sector_balance(report, "GERAL")
-        self._assert_sector_balance(report, "EMERGENCIA")
+        _assert_sector_balance(report, "GERAL")
+        _assert_sector_balance(report, "EMERGENCIA")
 
     def test_same_sector_reappearance_after_gap_produces_no_phantom_events(
         self, catalog
@@ -1024,7 +1025,7 @@ class TestTransientGapOriginPreservation:
         report = _materialize()
 
         _assert_no_sector_event(report, PATIENT_RECORD)
-        self._assert_sector_balance(report, "GERAL")
+        _assert_sector_balance(report, "GERAL")
 
     def test_reappearance_without_prior_resolved_origin_fails_closed_to_unknown_origin(
         self, catalog
@@ -1276,8 +1277,14 @@ class TestFailClosedAttribution:
 
         report = _materialize(policy=_policy(external=(EXTERNAL_ORIGIN,)))
 
-        _assert_no_sector_event(report, PATIENT_RECORD)
         assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        assert not report.events.filter(detected_at=OPENING_AT).exists()
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.HOSPITAL_ADMISSION
+        assert event.destination_sector is not None
+        assert event.destination_sector.stable_key == "GERAL"
+        assert event.detected_not_before == OPENING_AT
+        assert event.detected_at == CLOSING_AT
 
     def test_conflicting_identity_taints_a_later_reappearance_after_a_gap(
         self, catalog
@@ -1315,8 +1322,267 @@ class TestFailClosedAttribution:
 
         report = _materialize(policy=_policy(external=(EXTERNAL_ORIGIN,)))
 
-        # The contradiction is not resolved by a gap: an untrusted record can
-        # never become an admission, an entry or a transfer later.
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        assert not report.events.filter(detected_at=OPENING_AT).exists()
+        assert not report.events.filter(detected_at=INTERIOR_AT).exists()
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.HOSPITAL_ADMISSION
+        assert event.destination_sector is not None
+        assert event.destination_sector.stable_key == "GERAL"
+        assert event.detected_not_before == INTERIOR_AT
+        assert event.detected_at == CLOSING_AT
+
+    def test_absent_then_ambiguous_interior_then_closing_derives_entry_and_balance(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            anchor=[],
+            opening=[],
+            interior=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                ),
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                ),
+            ],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                )
+            ],
+        )
+
+        report = _materialize(policy=_policy(external=(EXTERNAL_ORIGIN,)))
+
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        assert not report.events.filter(detected_at=INTERIOR_AT).exists()
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.HOSPITAL_ADMISSION
+        assert event.destination_sector is not None
+        assert event.destination_sector.stable_key == "GERAL"
+        assert event.detected_not_before == INTERIOR_AT
+        assert event.detected_at == CLOSING_AT
+        _assert_sector_balance(report, "GERAL")
+        _assert_sector_balance(report, "EMERGENCIA")
+
+    def test_ambiguous_intermediate_transfer_resumes_from_last_unambiguous(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+                _occupied(
+                    code=UNRATED_CODE,
+                    bed="950-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+            ],
+            closing=[
+                _occupied(
+                    code=UNRATED_CODE,
+                    bed="950-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+
+        report = _materialize()
+
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        assert not report.events.filter(detected_at=INTERIOR_AT).exists()
+        event = _single_event(report, PATIENT_RECORD)
+        assert event.kind == DailyStatisticsEventKind.INTERNAL_TRANSFER
+        assert event.origin_sector is not None
+        assert event.origin_sector.stable_key == "GERAL"
+        assert event.destination_sector is not None
+        assert event.destination_sector.stable_key == "NAO-TARIFADO"
+        assert event.detected_not_before == OPENING_AT
+        assert event.detected_at == CLOSING_AT
+        _assert_sector_balance(report, "GERAL")
+        _assert_sector_balance(report, "EMERGENCIA")
+        _assert_sector_balance(report, "NAO-TARIFADO")
+
+    def test_ambiguous_intermediate_same_sector_reappearance_stays_silent(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            interior=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                ),
+            ],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-B",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+        )
+
+        report = _materialize()
+
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+        _assert_no_sector_event(report, PATIENT_RECORD)
+        _assert_sector_balance(report, "GERAL")
+        _assert_sector_balance(report, "EMERGENCIA")
+
+    def test_conflicting_identity_on_closing_photograph_fails_closed(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            anchor=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                ),
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                ),
+            ],
+        )
+
+        report = _materialize(policy=_policy(external=(EXTERNAL_ORIGIN,)))
+
+        _assert_no_sector_event(report, PATIENT_RECORD)
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+
+    def test_conflicting_identity_entry_on_closing_photograph_fails_closed(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            anchor=[],
+            opening=[],
+            closing=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                ),
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                    origem=EXTERNAL_ORIGIN,
+                ),
+            ],
+        )
+
+        report = _materialize(policy=_policy(external=(EXTERNAL_ORIGIN,)))
+
+        _assert_no_sector_event(report, PATIENT_RECORD)
+        assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
+
+    def test_incomplete_identity_on_closing_photograph_fails_closed(
+        self, catalog
+    ):
+        _chain(
+            catalog,
+            anchor=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            opening=[
+                _occupied(
+                    code=GERAL_CODE,
+                    bed="900-A",
+                    record=PATIENT_RECORD,
+                    name=PATIENT_NAME,
+                )
+            ],
+            closing=[
+                _occupied(
+                    code=EMERGENCY_CODE,
+                    bed="940-A",
+                    record=PATIENT_RECORD,
+                    name="",
+                )
+            ],
+        )
+
+        report = _materialize()
+
         _assert_no_sector_event(report, PATIENT_RECORD)
         assert QUALITY_AMBIGUOUS_PATIENT_IDENTITY in report.quality_warnings_json
 
