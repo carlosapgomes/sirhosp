@@ -1,0 +1,26 @@
+{% extends "base_sidebar.html" %}
+
+{% block page_title %}Histórico da Solicitação #{{ transfer_request.pk }}{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h1 class="h5 fw-bold mb-1" style="color: var(--sirhosp-sidebar-bg);">
+      Histórico da Solicitação #{{ transfer_request.pk }}
+    </h1>
+    <p class="text-muted small mb-0">
+      {{ transfer_request.patient_name }} · Prontuário {{ transfer_request.patient_record }} ·
+      Especialidade {{ transfer_request.specialty_code }}
+    </p>
+  </div>
+  <a href="{% url 'bed_management:index' %}?tab=solicitacoes" class="btn btn-outline-secondary btn-sm">
+    Voltar para Gestão de Leitos
+  </a>
+</div>
+
+<div class="card border-0 shadow-sm">
+  <div class="card-body">
+    {% include "bed_management/_transfer_history.html" with transfer_request=transfer_request revisions=revisions %}
+  </div>
+</div>
+{% endblock %}

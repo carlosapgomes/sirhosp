@@ -34,6 +34,15 @@
   </div>
 </div>
 
+{% if messages %}
+  {% for message in messages %}
+    <div class="alert alert-success alert-dismissible fade show" role="status">
+      {{ message }}
+      <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Fechar"></button>
+    </div>
+  {% endfor %}
+{% endif %}
+
 <!-- Tabs -->
 <ul class="nav nav-tabs mb-3" role="tablist">
   <li class="nav-item" role="presentation">
@@ -127,9 +136,6 @@
     </div>
   {% endif %}
 {% else %}
-  <div class="alert alert-info" role="status" data-testid="transfers-placeholder">
-    Aba de Solicitações de Transferência Interna em modo
-    <strong>{% if mode == mode_materno_infantil %}Materno-Infantil{% else %}Adulto{% endif %}</strong>.
-  </div>
+  {% include "bed_management/_transfer_requests_tab.html" %}
 {% endif %}
 {% endblock %}

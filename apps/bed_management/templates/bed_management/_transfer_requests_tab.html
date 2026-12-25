@@ -1,0 +1,258 @@
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div class="btn-group btn-group-sm" role="group" aria-label="Visão da fila">
+    <a href="?mode={{ mode }}&amp;tab={{ tab_transfers }}&amp;status=pending"
+       class="btn {% if transfers_result.selected_status == 'pending' %}btn-secondary active{% else %}btn-outline-secondary{% endif %}"
+       data-testid="queue-pending-link">
+      Fila Pendente
+    </a>
+    <a href="?mode={{ mode }}&amp;tab={{ tab_transfers }}&amp;status={{ status_filter_all }}"
+       class="btn {% if transfers_result.selected_status == status_filter_all %}btn-secondary active{% else %}btn-outline-secondary{% endif %}"
+       data-testid="queue-history-link">
+      Histórico (Todas)
+    </a>
+  </div>
+  <span class="text-muted small" data-testid="transfers-count">
+    {{ transfers_result.rows|length }} solicitação(ões) exibida(s)
+  </span>
+</div>
+
+<div class="card border-0 shadow-sm mb-3">
+  <div class="card-body">
+    <form method="get" class="row g-2 align-items-end" data-testid="transfers-filters">
+      <input type="hidden" name="mode" value="{{ mode }}">
+      <input type="hidden" name="tab" value="{{ tab_transfers }}">
+
+      <div class="col-6 col-md-2">
+        <label for="t_status" class="form-label small fw-semibold">Status</label>
+        <select name="status" id="t_status" class="form-select form-select-sm">
+          {% for val, label in status_choices %}
+            <option value="{{ val }}"{% if transfers_result.selected_status == val %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="col-6 col-md-2">
+        <label for="t_data_inicio" class="form-label small fw-semibold">Data inicial</label>
+        <input type="date" name="data_inicio" id="t_data_inicio"
+               value="{{ transfers_result.date_from }}"
+               class="form-control form-control-sm">
+      </div>
+
+      <div class="col-6 col-md-2">
+        <label for="t_data_fim" class="form-label small fw-semibold">Data final</label>
+        <input type="date" name="data_fim" id="t_data_fim"
+               value="{{ transfers_result.date_to }}"
+               class="form-control form-control-sm">
+      </div>
+
+      <div class="col-6 col-md-2">
+        <label for="t_unidade" class="form-label small fw-semibold">Unidade solicitante</label>
+        <select name="unidade" id="t_unidade" class="form-select form-select-sm">
+          <option value="">Todas</option>
+          {% for u_opt in transfers_result.unit_options %}
+            <option value="{{ u_opt }}"{% if transfers_result.selected_unit == u_opt %} selected{% endif %}>{{ u_opt }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="col-6 col-md-2">
+        <label for="t_especialidade" class="form-label small fw-semibold">Especialidade</label>
+        <select name="especialidade" id="t_especialidade" class="form-select form-select-sm">
+          <option value="">Todas</option>
+          {% for spec_code, spec_label in transfers_result.specialty_options %}
+            <option value="{{ spec_code }}"{% if transfers_result.selected_specialty == spec_code %} selected{% endif %}>{{ spec_label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="col-6 col-md-2">
+        <label for="t_q" class="form-label small fw-semibold">Busca</label>
+        <input type="search" name="q" id="t_q"
+               value="{{ transfers_result.search_query }}"
+               placeholder="Paciente, prontuário..."
+               class="form-control form-control-sm">
+      </div>
+
+      <div class="col-12 d-flex gap-2">
+        <button type="submit" class="btn btn-primary btn-sm" data-testid="transfers-filters-apply">Filtrar</button>
+        <a href="?mode={{ mode }}&amp;tab={{ tab_transfers }}" class="btn btn-outline-secondary btn-sm">Limpar</a>
+      </div>
+    </form>
+  </div>
+</div>
+
+{% if transfers_result.filter_warnings %}
+  <div class="alert alert-warning py-2 small" role="status" data-testid="transfers-filter-warning">
+    {% for warning in transfers_result.filter_warnings %}
+      <div>{{ warning }}</div>
+    {% endfor %}
+  </div>
+{% endif %}
+
+{% if not transfers_result.rows %}
+  <div class="alert alert-secondary" role="status" data-testid="empty-transfers">
+    Nenhuma solicitação encontrada para o modo e filtros selecionados.
+  </div>
+{% else %}
+  <div class="d-flex flex-column gap-2" data-testid="transfers-list">
+    {% for row in transfers_result.rows %}
+      {% with req=row.request %}
+      <div class="card border-0 shadow-sm" data-testid="transfer-card-{{ req.pk }}">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
+            <div>
+              <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                <span class="fw-bold">{{ req.patient_name }}</span>
+                <span class="badge bg-light text-dark border">Prontuário {{ req.patient_record }}</span>
+                {% if req.patient_sex %}
+                  <span class="badge bg-light text-dark border">Sexo: {{ req.patient_sex }}</span>
+                {% endif %}
+                {% if req.has_infection %}
+                  <span class="badge bg-danger-subtle text-danger-emphasis border border-danger-subtle">Infecção</span>
+                {% endif %}
+                <span class="badge {% if req.local_status == 'pending' %}bg-warning-subtle text-warning-emphasis{% elif req.local_status == 'attended' %}bg-success-subtle text-success-emphasis{% elif req.local_status == 'cancelled' %}bg-secondary-subtle text-secondary-emphasis{% else %}bg-info-subtle text-info-emphasis{% endif %}"
+                      data-testid="transfer-status-{{ req.pk }}">
+                  {{ req.get_local_status_display }}
+                </span>
+              </div>
+
+              <div class="small text-muted">
+                <strong>Solicitada em:</strong> {{ req.requested_at|date:"d/m/Y H:i" }}
+                · <strong>Especialidade:</strong>
+                <span class="text-dark fw-semibold">{{ req.specialty_code }}</span>{% if row.specialty_name %} ({{ row.specialty_name }}){% endif %}
+                {% if req.accommodation %} · <strong>Acomod.:</strong> {{ req.accommodation }}{% endif %}
+                {% if req.professor %} · <strong>Prof.:</strong> {{ req.professor }}{% endif %}
+              </div>
+
+              <div class="small text-muted mt-1">
+                <strong>Origem:</strong> {{ req.origin_unit_name|default:"—" }}
+                {% if req.current_bed %} · <strong>Leito atual:</strong> {{ req.current_bed }}{% endif %}
+                {% if req.granted_bed %} · <strong>Leito concedido:</strong> {{ req.granted_bed }}{% endif %}
+              </div>
+
+              <div class="small mt-1" data-testid="transfer-observation-{{ req.pk }}">
+                <strong>Observação:</strong>
+                {% if req.observation %}
+                  <span>{{ req.observation }}</span>
+                {% else %}
+                  <span class="text-muted">—</span>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="d-flex flex-wrap gap-1">
+              <button type="button"
+                      class="btn btn-outline-secondary btn-sm"
+                      data-testid="transfer-history-btn-{{ req.pk }}"
+                      data-bs-toggle="collapse"
+                      data-bs-target="#transfer-history-collapse-{{ req.pk }}"
+                      hx-get="{{ row.history_url }}"
+                      hx-target="#transfer-history-body-{{ req.pk }}"
+                      hx-swap="innerHTML"
+                      hx-trigger="click once">
+                Histórico ({{ row.revisions|length }})
+              </button>
+
+              {% if can_write %}
+                {% if req.local_status == 'pending' %}
+                  <button type="button"
+                          class="btn btn-outline-success btn-sm"
+                          data-testid="transfer-attend-btn-{{ req.pk }}"
+                          data-bs-toggle="collapse"
+                          data-bs-target="#transfer-attend-collapse-{{ req.pk }}">
+                    Atendida
+                  </button>
+                  <button type="button"
+                          class="btn btn-outline-danger btn-sm"
+                          data-testid="transfer-cancel-btn-{{ req.pk }}"
+                          data-bs-toggle="collapse"
+                          data-bs-target="#transfer-cancel-collapse-{{ req.pk }}">
+                    Cancelada
+                  </button>
+                {% else %}
+                  <button type="button"
+                          class="btn btn-outline-warning btn-sm"
+                          data-testid="transfer-reopen-btn-{{ req.pk }}"
+                          data-bs-toggle="collapse"
+                          data-bs-target="#transfer-reopen-collapse-{{ req.pk }}">
+                    Reabrir
+                  </button>
+                {% endif %}
+                <button type="button"
+                        class="btn btn-outline-primary btn-sm"
+                        data-testid="transfer-obs-btn-{{ req.pk }}"
+                        data-bs-toggle="collapse"
+                        data-bs-target="#transfer-obs-collapse-{{ req.pk }}">
+                  Editar observação
+                </button>
+              {% endif %}
+            </div>
+          </div>
+
+          {% if can_write %}
+            {% if req.local_status == 'pending' %}
+              <div class="collapse mt-2" id="transfer-attend-collapse-{{ req.pk }}">
+                <form method="post" action="{{ row.attend_url }}"
+                      hx-post="{{ row.attend_url }}" hx-swap="none"
+                      class="d-flex flex-wrap gap-2 align-items-center bg-light p-2 rounded">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ current_path }}">
+                  <input type="text" name="observation" value="{{ req.observation }}"
+                         placeholder="Leito destino (ex.: 4B-02)"
+                         class="form-control form-control-sm" style="max-width: 320px;">
+                  <button type="submit" class="btn btn-success btn-sm">Confirmar Atendida</button>
+                </form>
+              </div>
+
+              <div class="collapse mt-2" id="transfer-cancel-collapse-{{ req.pk }}">
+                <form method="post" action="{{ row.cancel_url }}"
+                      hx-post="{{ row.cancel_url }}" hx-swap="none"
+                      class="d-flex flex-wrap gap-2 align-items-center bg-light p-2 rounded">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ current_path }}">
+                  <input type="text" name="observation" value="{{ req.observation }}"
+                         placeholder="Motivo do cancelamento"
+                         class="form-control form-control-sm" style="max-width: 320px;">
+                  <button type="submit" class="btn btn-danger btn-sm">Confirmar Cancelamento</button>
+                </form>
+              </div>
+            {% else %}
+              <div class="collapse mt-2" id="transfer-reopen-collapse-{{ req.pk }}">
+                <form method="post" action="{{ row.reopen_url }}"
+                      hx-post="{{ row.reopen_url }}" hx-swap="none"
+                      class="d-flex flex-wrap gap-2 align-items-center bg-light p-2 rounded">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ current_path }}">
+                  <input type="text" name="observation" value="{{ req.observation }}"
+                         placeholder="Observação da reabertura (opcional)"
+                         class="form-control form-control-sm" style="max-width: 320px;">
+                  <button type="submit" class="btn btn-warning btn-sm">Confirmar Reabertura</button>
+                </form>
+              </div>
+            {% endif %}
+
+            <div class="collapse mt-2" id="transfer-obs-collapse-{{ req.pk }}">
+              <form method="post" action="{{ row.observation_url }}"
+                    hx-post="{{ row.observation_url }}" hx-swap="none"
+                    class="d-flex flex-wrap gap-2 align-items-center bg-light p-2 rounded">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{{ current_path }}">
+                <input type="text" name="observation" value="{{ req.observation }}"
+                       placeholder="Observação"
+                       class="form-control form-control-sm" style="max-width: 320px;">
+                <button type="submit" class="btn btn-primary btn-sm">Salvar observação</button>
+              </form>
+            </div>
+          {% endif %}
+
+          <div class="collapse mt-2" id="transfer-history-collapse-{{ req.pk }}">
+            <div id="transfer-history-body-{{ req.pk }}" class="border-top pt-2">
+              {% include "bed_management/_transfer_history.html" with transfer_request=req revisions=row.revisions %}
+            </div>
+          </div>
+        </div>
+      </div>
+      {% endwith %}
+    {% endfor %}
+  </div>
+{% endif %}
