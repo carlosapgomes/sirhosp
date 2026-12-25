@@ -438,6 +438,22 @@ def run_single_cycle(
             # Aggregate case counters only; never patient identity.
             result["absence_observation"] = observation
 
+        # Step 7.6: best-effort transfer requests extraction on census cadence.
+        # Isolated so failures never interrupt census cycles or materialization.
+        try:
+            call_command("extract_transfer_requests")
+        except (Exception, SystemExit) as exc:
+            logger.warning(
+                "Transfer requests extraction hook failed (%s).",
+                type(exc).__name__,
+            )
+            result["transfer_requests_extraction"] = {
+                "ok": False,
+                "error_type": type(exc).__name__,
+            }
+        else:
+            result["transfer_requests_extraction"] = {"ok": True}
+
         # Step 8: Success
         result["outcome"] = "success"
         result["message"] = (
