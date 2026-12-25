@@ -47,6 +47,7 @@ INSTALLED_APPS = [
     "apps.deaths.DeathsConfig",
     "apps.admissions.AdmissionsConfig",
     "apps.pending_items.apps.PendingItemsConfig",
+    "apps.bed_management.apps.BedManagementConfig",
     "apps.upstream_api",
 ]
 

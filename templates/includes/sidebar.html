@@ -25,6 +25,10 @@
       <i class="bi bi-door-open"></i>
       Leitos
     </a>
+    <a href="{% url 'bed_management:index' %}" class="sirhosp-sidebar-link {% if active_menu == 'gestao_leitos' %}active{% endif %}" data-testid="nav-gestao-leitos">
+      <i class="bi bi-hospital-fill"></i>
+      Gestão de Leitos
+    </a>
     {% if perms.statistics_reports.view_daily_statistics %}
     <a href="{% url 'statistics_reports:daily_report' %}" class="sirhosp-sidebar-link {% if active_menu == 'estatisticas' %}active{% endif %}">
       <i class="bi bi-bar-chart"></i>

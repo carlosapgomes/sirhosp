@@ -21,4 +21,5 @@ urlpatterns = [
     path("", include("apps.summaries.urls")),
     path("", include("apps.accounts.urls")),
     path("", include("apps.pending_items.urls")),
+    path("", include("apps.bed_management.urls")),
 ]

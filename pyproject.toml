@@ -95,6 +95,7 @@ type = "forbidden"
 source_modules = [
     "apps.accounts",
     "apps.admissions",
+    "apps.bed_management",
     "apps.census",
     "apps.clinical_docs",
     "apps.core",
@@ -119,6 +120,7 @@ allow_indirect_imports = true
 source_modules = [
     "apps.accounts",
     "apps.admissions",
+    "apps.bed_management",
     "apps.census",
     "apps.clinical_docs",
     "apps.core",
@@ -141,6 +143,7 @@ allow_indirect_imports = true
 source_modules = [
     "apps.accounts",
     "apps.admissions",
+    "apps.bed_management",
     "apps.census",
     "apps.clinical_docs",
     "apps.core",
@@ -171,6 +174,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "apps.admissions",
+    "apps.bed_management",
     "apps.census",
     "apps.deaths",
     "apps.discharges",

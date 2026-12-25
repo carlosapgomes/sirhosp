@@ -1,0 +1,135 @@
+{% extends "base_sidebar.html" %}
+
+{% block page_title %}Gestão de Leitos{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h1 class="h5 fw-bold mb-1" style="color: var(--sirhosp-sidebar-bg);">Gestão de Leitos</h1>
+    <p class="text-muted small mb-0">
+      {% if available_result and available_result.captured_at %}
+        Último censo aceito: {{ available_result.captured_at|date:"d/m/Y H:i" }}.
+      {% elif active_tab == tab_available %}
+        Nenhum censo aceito disponível no momento.
+      {% else %}
+        Solicitações de Transferência Interna.
+      {% endif %}
+    </p>
+  </div>
+
+  <!-- Mode toggle: Materno-Infantil vs Adulto -->
+  <div class="btn-group" role="group" aria-label="Modo assistencial" data-testid="mode-toggle">
+    <a href="?mode={{ mode_materno_infantil }}&amp;tab={{ active_tab }}"
+       class="btn btn-sm {% if mode == mode_materno_infantil %}btn-primary active{% else %}btn-outline-primary{% endif %}"
+       aria-pressed="{% if mode == mode_materno_infantil %}true{% else %}false{% endif %}"
+       data-testid="mode-materno-infantil">
+      Materno-Infantil
+    </a>
+    <a href="?mode={{ mode_adulto }}&amp;tab={{ active_tab }}"
+       class="btn btn-sm {% if mode == mode_adulto %}btn-primary active{% else %}btn-outline-primary{% endif %}"
+       aria-pressed="{% if mode == mode_adulto %}true{% else %}false{% endif %}"
+       data-testid="mode-adulto">
+      Adulto
+    </a>
+  </div>
+</div>
+
+<!-- Tabs -->
+<ul class="nav nav-tabs mb-3" role="tablist">
+  <li class="nav-item" role="presentation">
+    <a class="nav-link {% if active_tab == tab_available %}active{% endif %}"
+       href="?mode={{ mode }}&amp;tab={{ tab_available }}"
+       data-testid="tab-disponiveis">
+      Leitos Disponíveis
+    </a>
+  </li>
+  <li class="nav-item" role="presentation">
+    <a class="nav-link {% if active_tab == tab_transfers %}active{% endif %}"
+       href="?mode={{ mode }}&amp;tab={{ tab_transfers }}"
+       data-testid="tab-solicitacoes">
+      Solicitações de Transferência Interna
+    </a>
+  </li>
+</ul>
+
+{% if active_tab == tab_available %}
+  <div class="card border-0 shadow-sm mb-3">
+    <div class="card-body">
+      <form method="get" class="row g-2 align-items-end" data-testid="available-beds-filters">
+        <input type="hidden" name="mode" value="{{ mode }}">
+        <input type="hidden" name="tab" value="{{ tab_available }}">
+        <div class="col-12 col-md-4">
+          <label for="f_situacao" class="form-label small fw-semibold">Situação</label>
+          <select name="situacao" id="f_situacao" class="form-select form-select-sm">
+            <option value="">Todas</option>
+            {% for sit in available_result.situation_options %}
+              <option value="{{ sit }}"{% if selected_situation == sit %} selected{% endif %}>{{ sit }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-12 col-md-4">
+          <label for="f_unidade" class="form-label small fw-semibold">Unidade / Enfermaria</label>
+          <select name="unidade" id="f_unidade" class="form-select form-select-sm">
+            <option value="">Todas</option>
+            {% for u_key, u_label in available_result.unit_options %}
+              <option value="{{ u_key }}"{% if selected_unit == u_key %} selected{% endif %}>{{ u_label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-12 col-md-4 d-flex gap-2">
+          <button type="submit" class="btn btn-primary btn-sm" data-testid="filters-apply">Filtrar</button>
+          <a href="?mode={{ mode }}&amp;tab={{ tab_available }}" class="btn btn-outline-secondary btn-sm">Limpar</a>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {% if available_result.run_id is None %}
+    <div class="alert alert-info" role="status" data-testid="no-accepted-census">
+      Nenhum censo aceito disponível para exibição de leitos no momento.
+    </div>
+  {% elif not available_result.beds %}
+    <div class="alert alert-secondary" role="status" data-testid="empty-available-beds">
+      Nenhum leito não ocupado encontrado para o modo e filtros selecionados.
+    </div>
+  {% else %}
+    <div class="card border-0 shadow-sm">
+      <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0" data-testid="available-beds-table">
+          <thead class="table-light">
+            <tr>
+              <th scope="col">Unidade / Enfermaria</th>
+              <th scope="col">Leito</th>
+              <th scope="col">Situação</th>
+              <th scope="col">Última movimentação</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for bed in available_result.beds %}
+              <tr class="{% if bed.is_divergent %}table-warning{% endif %}">
+                <td>{{ bed.unit_label }}</td>
+                <td class="fw-semibold">{{ bed.bed }}</td>
+                <td>
+                  {% if bed.is_divergent %}
+                    <span class="badge bg-warning text-dark me-1">Divergente</span>
+                    <span class="small">{{ bed.situation_label }}</span>
+                    <div class="small text-muted">{{ bed.divergence_detail }}</div>
+                  {% else %}
+                    <span class="badge bg-light text-dark border">{{ bed.situation_label }}</span>
+                  {% endif %}
+                </td>
+                <td>{{ bed.movement_display }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {% endif %}
+{% else %}
+  <div class="alert alert-info" role="status" data-testid="transfers-placeholder">
+    Aba de Solicitações de Transferência Interna em modo
+    <strong>{% if mode == mode_materno_infantil %}Materno-Infantil{% else %}Adulto{% endif %}</strong>.
+  </div>
+{% endif %}
+{% endblock %}
