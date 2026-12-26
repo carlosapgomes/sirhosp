@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from functools import wraps
@@ -28,7 +27,6 @@ from apps.bed_management.forms import (
     TransferRequestFilterForm,
 )
 from apps.bed_management.models import (
-    SpecialtyWardMapping,
     TransferRequest,
     TransferRequestRevision,
     TransferRequestRevisionAction,
@@ -39,6 +37,13 @@ from apps.bed_management.sectors import (
     MODE_MATERNO_INFANTIL,
     classify_sector_mode,
     normalize_mode,
+)
+from apps.bed_management.suggestions import (
+    TransferSuggestionResult,
+    WardMappingLookup,
+    load_census_reserva_interna_beds,
+    load_ward_mapping_lookup,
+    suggest_beds_for_request,
 )
 from apps.census.models import Specialty
 
@@ -69,6 +74,7 @@ class TransferRequestRow:
     specialty_name: str
     mode: str
     revisions: list[TransferRevisionViewRow]
+    suggestions: TransferSuggestionResult | None
     attend_url: str
     cancel_url: str
     observation_url: str
@@ -156,34 +162,12 @@ def _format_revisions(
     return formatted
 
 
-def _load_ward_mapping_lookup() -> (
-    tuple[dict[tuple[str, str], list[str]], dict[str, list[str]]]
-):
-    exact_map: dict[tuple[str, str], list[str]] = defaultdict(list)
-    wildcard_map: dict[str, list[str]] = defaultdict(list)
-    rows = SpecialtyWardMapping.objects.filter(is_active=True).values_list(
-        "specialty_code", "accommodation", "target_group_key"
-    )
-    for spec_code, accommodation, target_group_key in rows:
-        spec = _norm_upper(spec_code)
-        accom = _norm_upper(accommodation)
-        target = _norm_upper(target_group_key)
-        if not spec or not target:
-            continue
-        if accom:
-            exact_map[(spec, accom)].append(target)
-        else:
-            wildcard_map[spec].append(target)
-    return dict(exact_map), dict(wildcard_map)
-
-
 def _classify_transfer_mode(
     *,
     origin_group_key: str,
     specialty_code: str,
     accommodation: str,
-    exact_map: dict[tuple[str, str], list[str]],
-    wildcard_map: dict[str, list[str]],
+    mapping_lookup: WardMappingLookup,
 ) -> str:
     if (
         origin_group_key
@@ -192,13 +176,7 @@ def _classify_transfer_mode(
     ):
         return MODE_MATERNO_INFANTIL
 
-    spec = _norm_upper(specialty_code)
-    accom = _norm_upper(accommodation)
-    target_keys = (
-        exact_map[(spec, accom)]
-        if accom and (spec, accom) in exact_map
-        else wildcard_map.get(spec, [])
-    )
+    target_keys = mapping_lookup.resolve_targets(specialty_code, accommodation)
     if any(
         classify_sector_mode(stable_key=key) == MODE_MATERNO_INFANTIL
         for key in target_keys
@@ -269,7 +247,7 @@ def _list_transfer_requests(request: HttpRequest, *, mode: str) -> TransferReque
         if norm_code:
             specialty_names[norm_code] = name.strip()
 
-    exact_map, wildcard_map = _load_ward_mapping_lookup()
+    mapping_lookup = load_ward_mapping_lookup()
 
     # Load mode-wide dropdown options in one constant query.
     option_rows = TransferRequest.objects.values_list(
@@ -282,8 +260,7 @@ def _list_transfer_requests(request: HttpRequest, *, mode: str) -> TransferReque
             origin_group_key=origin_key,
             specialty_code=spec_code,
             accommodation=accom,
-            exact_map=exact_map,
-            wildcard_map=wildcard_map,
+            mapping_lookup=mapping_lookup,
         )
         if row_mode != mode:
             continue
@@ -333,25 +310,50 @@ def _list_transfer_requests(request: HttpRequest, *, mode: str) -> TransferReque
             | Q(specialty_code__icontains=search_query)
         )
 
-    rows: list[TransferRequestRow] = []
+    filtered_requests: list[tuple[TransferRequest, str]] = []
     for req in qs.order_by("-requested_at", "-pk"):
         row_mode = _classify_transfer_mode(
             origin_group_key=req.origin_group_key,
             specialty_code=req.specialty_code,
             accommodation=req.accommodation,
-            exact_map=exact_map,
-            wildcard_map=wildcard_map,
+            mapping_lookup=mapping_lookup,
         )
         if row_mode != mode:
             continue
+        filtered_requests.append((req, row_mode))
+
+    has_pending = any(
+        req.local_status == TransferRequestStatus.PENDING
+        for req, _ in filtered_requests
+    )
+    if has_pending:
+        census_available, reserva_beds = load_census_reserva_interna_beds()
+    else:
+        census_available, reserva_beds = False, []
+
+    rows: list[TransferRequestRow] = []
+    for req, row_mode in filtered_requests:
         spec_name = specialty_names.get(_norm_upper(req.specialty_code), "")
         revisions = _format_revisions(list(req.revisions.all()))
+        suggestions = (
+            suggest_beds_for_request(
+                specialty_code=req.specialty_code,
+                accommodation=req.accommodation,
+                patient_sex=req.patient_sex,
+                mapping_lookup=mapping_lookup,
+                reserva_beds=reserva_beds,
+                census_available=census_available,
+            )
+            if req.local_status == TransferRequestStatus.PENDING
+            else None
+        )
         rows.append(
             TransferRequestRow(
                 request=req,
                 specialty_name=spec_name,
                 mode=row_mode,
                 revisions=revisions,
+                suggestions=suggestions,
                 attend_url=reverse("bed_management:transfer_attend", args=[req.pk]),
                 cancel_url=reverse("bed_management:transfer_cancel", args=[req.pk]),
                 observation_url=reverse(

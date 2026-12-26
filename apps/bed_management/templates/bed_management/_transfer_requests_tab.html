@@ -138,6 +138,38 @@
                   <span class="text-muted">—</span>
                 {% endif %}
               </div>
+
+              {% if req.local_status == 'pending' and row.suggestions %}
+                <div class="small mt-2" data-testid="transfer-suggestions-{{ req.pk }}">
+                  <strong>Leitos sugeridos (RESERVA INTERNA):</strong>
+                  {% if not row.suggestions.has_mapping %}
+                    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle ms-1"
+                          data-testid="transfer-no-mapping-{{ req.pk }}">
+                      Sem mapeamento de unidade destino
+                    </span>
+                  {% elif not row.suggestions.census_available %}
+                    <span class="text-muted ms-1">
+                      Unidades mapeadas: {{ row.suggestions.target_group_keys|join:", " }} · Nenhum censo aceito disponível.
+                    </span>
+                  {% elif not row.suggestions.candidates %}
+                    <span class="text-muted ms-1" data-testid="transfer-no-candidates-{{ req.pk }}">
+                      Nenhum leito compatível em RESERVA INTERNA nas unidades mapeadas ({{ row.suggestions.target_group_keys|join:", " }}).
+                    </span>
+                  {% else %}
+                    <div class="d-flex flex-wrap gap-1 mt-1">
+                      {% for cand in row.suggestions.candidates %}
+                        <span class="badge {% if cand.is_gender_confirmed %}bg-success-subtle text-success-emphasis border border-success-subtle{% else %}bg-light text-dark border{% endif %} d-inline-flex align-items-center gap-1"
+                              data-testid="suggestion-bed-{{ req.pk }}-{{ cand.bed }}">
+                          <span class="fw-semibold">{{ cand.unit_label }} · {{ cand.bed }}</span>
+                          <span class="{% if cand.is_gender_confirmed %}text-success-emphasis{% else %}text-muted{% endif %}">
+                            — {{ cand.compatibility_label }}
+                          </span>
+                        </span>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </div>
+              {% endif %}
             </div>
 
             <div class="d-flex flex-wrap gap-1">
