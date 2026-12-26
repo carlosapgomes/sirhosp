@@ -33,6 +33,7 @@ Contexto técnico e de domínio para retomada rápida e onboarding com contexto 
 - `apps/patients/` — espelho de pacientes e dados demográficos.
 - `apps/admissions/` — modelo longitudinal de internações, resolução de duplicidade, movimentações, reconciliação de saídas e detecção de internações obsoletas (`ADR-0002`, `ADR-0009`).
 - `apps/census/` — extração e processamento de snapshots do censo, catálogo temporal de capacidade/leitos, ocupação por setor e orquestração adaptativa (`ADR-0003` a `ADR-0007`, `ADR-0010`).
+- `apps/bed_management/` — portal Gestão de Leitos (leitos disponíveis do último censo aceito, extração/reconciliação de solicitações de transferência interna com auditoria do grupo `Gestão de Leitos` e sugestões `RESERVA INTERNA` com compatibilidade de gênero do quarto).
 - `apps/clinical_docs/` — ledger canônico de eventos/documentos clínicos, evoluções e prescrições (`ADR-0002`).
 - `apps/deaths/` e `apps/discharges/` — rastreamento diário de óbitos, altas e indicadores pós-alta médica.
 - `apps/pending_items/` — pendências de internados e portal operacional correspondente.
