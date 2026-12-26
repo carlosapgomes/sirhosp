@@ -322,11 +322,12 @@ def _list_transfer_requests(request: HttpRequest, *, mode: str) -> TransferReque
             continue
         filtered_requests.append((req, row_mode))
 
-    has_pending = any(
+    has_mapped_pending = any(
         req.local_status == TransferRequestStatus.PENDING
+        and bool(mapping_lookup.resolve_targets(req.specialty_code, req.accommodation))
         for req, _ in filtered_requests
     )
-    if has_pending:
+    if has_mapped_pending:
         census_available, reserva_beds = load_census_reserva_interna_beds()
     else:
         census_available, reserva_beds = False, []
@@ -535,14 +536,17 @@ def transfer_request_observation(
     parsed = _parse_observation_and_next(request)
     if isinstance(parsed, HttpResponse):
         return parsed
-    _, observation, next_url = parsed
+    has_observation, observation, next_url = parsed
     actor = request.user if request.user.is_authenticated else None
 
     with transaction.atomic():
         transfer_req = get_object_or_404(
             TransferRequest.objects.select_for_update(), pk=request_id
         )
-        transfer_req.observation = observation
+        new_observation = (
+            observation if has_observation else transfer_req.observation
+        )
+        transfer_req.observation = new_observation
         transfer_req.updated_by = actor  # type: ignore[assignment]
         transfer_req.save(update_fields=["observation", "updated_by", "updated_at"])
         TransferRequestRevision.objects.create(
@@ -550,7 +554,7 @@ def transfer_request_observation(
             action=TransferRequestRevisionAction.OBSERVATION_UPDATED,
             previous_status=transfer_req.local_status,
             new_status=transfer_req.local_status,
-            observation=observation,
+            observation=new_observation,
             actor=actor,  # type: ignore[arg-type]
         )
 
@@ -621,9 +625,16 @@ def transfer_request_history(request: HttpRequest, request_id: int) -> HttpRespo
     revisions = _format_revisions(
         list(transfer_req.revisions.select_related("actor").order_by("created_at", "pk"))
     )
+    raw_mode = request.GET.get("mode", "")
+    active_mode = (
+        raw_mode
+        if raw_mode in (MODE_MATERNO_INFANTIL, MODE_ADULTO)
+        else ""
+    )
     context = {
         "transfer_request": transfer_req,
         "revisions": revisions,
+        "mode": active_mode,
         "page_title": f"Histórico da Solicitação #{transfer_req.pk}",
         "active_menu": "gestao_leitos",
     }

@@ -225,11 +225,9 @@ def list_available_beds(
         CensusSnapshot.objects.filter(ingestion_run_id=run.pk)
         .only(
             "pk",
-            "captured_at",
             "setor",
             "setor_codigo",
             "leito",
-            "prontuario",
             "nome",
             "data_movimentacao",
             "source_movement_at",

@@ -36,7 +36,7 @@
 
 {% if messages %}
   {% for message in messages %}
-    <div class="alert alert-success alert-dismissible fade show" role="status">
+    <div class="alert {% if message.level_tag == 'error' %}alert-danger{% elif message.level_tag == 'warning' %}alert-warning{% elif message.level_tag == 'success' %}alert-success{% else %}alert-info{% endif %} alert-dismissible fade show" role="status">
       {{ message }}
       <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Fechar"></button>
     </div>

@@ -13,7 +13,7 @@
       Especialidade {{ transfer_request.specialty_code }}
     </p>
   </div>
-  <a href="{% url 'bed_management:index' %}?tab=solicitacoes" class="btn btn-outline-secondary btn-sm">
+  <a href="{% url 'bed_management:index' %}?{% if mode %}mode={{ mode }}&amp;{% endif %}tab=solicitacoes" class="btn btn-outline-secondary btn-sm">
     Voltar para Gestão de Leitos
   </a>
 </div>

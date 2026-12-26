@@ -118,7 +118,7 @@ def reconcile_transfer_requests(
     parsed_requests: Sequence[ParsedTransferRequest],
     *,
     now: datetime | None = None,
-    full_extraction_validated: bool = True,
+    full_extraction_validated: bool = False,
 ) -> ReconciliationSummary:
     """Reconcile parsed pending transfer requests atomically against PostgreSQL."""
     reconcile_at = now or timezone.now()

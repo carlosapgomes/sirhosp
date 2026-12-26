@@ -227,6 +227,7 @@ class TestTransferReconciliation:
                 req_pending_stay,
             ],
             now=t2,
+            full_extraction_validated=True,
         )
         assert summary.preserved == 2
         assert summary.updated == 1
@@ -348,3 +349,13 @@ class TestTransferReconciliation:
 
         saved = TransferRequest.objects.get(natural_key=item.natural_key)
         assert saved.origin_group_key == "EM-PED-AMAR"
+
+    def test_default_full_extraction_validated_is_fail_closed(self) -> None:
+        t1 = datetime(2026, 12, 25, 12, 0, tzinfo=BAHIA_TZ)
+        existing = _make_parsed_request(patient_record="99000123")
+        reconcile_transfer_requests([existing], now=t1)
+
+        summary = reconcile_transfer_requests([], now=t1 + timedelta(minutes=30))
+        assert summary.closed_in_source == 0
+        existing_db = TransferRequest.objects.get(natural_key=existing.natural_key)
+        assert existing_db.local_status == TransferRequestStatus.PENDING
