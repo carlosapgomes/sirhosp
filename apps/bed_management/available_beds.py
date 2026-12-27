@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db.models import Count, Exists, Min, OuterRef, Q
@@ -31,6 +32,13 @@ BAHIA_TZ = ZoneInfo("America/Bahia")
 _EPOCH_MIN = datetime.min.replace(tzinfo=UTC)
 _CENSUS_EXTRACTION_INTENT = "census_extraction"
 
+OVERDUE_KIND_INTERNAL = "reserva_interna"
+OVERDUE_KIND_REGULATION = "reserva_regulacao"
+OVERDUE_THRESHOLDS_HOURS: dict[str, tuple[str, int]] = {
+    "RESERVA INTERNA": (OVERDUE_KIND_INTERNAL, 48),
+    "RESERVA REGULACAO": (OVERDUE_KIND_REGULATION, 24),
+}
+
 
 @dataclass(frozen=True)
 class AvailableBedRow:
@@ -47,6 +55,9 @@ class AvailableBedRow:
     is_divergent: bool
     divergence_detail: str
     mode: str
+    overdue_kind: str | None = None
+    overdue_elapsed_label: str = ""
+    overdue_threshold_hours: int | None = None
 
 
 @dataclass(frozen=True)
@@ -58,10 +69,47 @@ class AvailableBedsResult:
     beds: list[AvailableBedRow]
     unit_options: list[tuple[str, str]]
     situation_options: list[str]
+    overdue_total_count: int = 0
+    overdue_internal_count: int = 0
+    overdue_regulation_count: int = 0
 
 
 def _normalize_text(value: str) -> str:
     return " ".join(value.strip().upper().split())
+
+
+def _normalize_ascii_upper(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value)
+    without_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(without_accents.strip().upper().split())
+
+
+def _format_overdue_elapsed(elapsed: timedelta, threshold_hours: int) -> str:
+    total_minutes = int(elapsed.total_seconds() // 60)
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > threshold_hours:
+        return f"{hours}h"
+    return f"{hours}h{minutes:02d}"
+
+
+def evaluate_reservation_overdue(
+    *,
+    situation_label: str,
+    source_movement_at: datetime | None,
+    is_divergent: bool,
+    now: datetime,
+) -> tuple[str | None, str, int | None]:
+    """Return overdue classification, compact elapsed label, and hour limit."""
+    if is_divergent or source_movement_at is None:
+        return None, "", None
+    rule = OVERDUE_THRESHOLDS_HOURS.get(_normalize_ascii_upper(situation_label))
+    if rule is None:
+        return None, "", None
+    kind, threshold_hours = rule
+    elapsed = now - source_movement_at
+    if elapsed <= timedelta(hours=threshold_hours):
+        return None, "", None
+    return kind, _format_overdue_elapsed(elapsed, threshold_hours), threshold_hours
 
 
 def _effective_operational_status(snapshot: CensusSnapshot) -> str | None:
@@ -207,9 +255,12 @@ def list_available_beds(
     mode: str | None = None,
     situation: str | None = None,
     unit: str | None = None,
+    overdue_only: bool = False,
+    now: datetime | None = None,
 ) -> AvailableBedsResult:
     """List deduplicated non-occupied beds from the latest accepted census run."""
     active_mode = normalize_mode(mode)
+    reference_now = now or timezone.now()
     resolved = _resolve_latest_accepted_census()
     if resolved is None:
         return AvailableBedsResult(
@@ -319,6 +370,15 @@ def list_available_beds(
             or "Unidade não informada"
         )
 
+        overdue_kind, overdue_elapsed_label, overdue_threshold_hours = (
+            evaluate_reservation_overdue(
+                situation_label=situation_label,
+                source_movement_at=rep.source_movement_at,
+                is_divergent=is_divergent,
+                now=reference_now,
+            )
+        )
+
         mode_beds.append(
             AvailableBedRow(
                 unit_key=unit_key,
@@ -332,8 +392,19 @@ def list_available_beds(
                 is_divergent=is_divergent,
                 divergence_detail=divergence_detail,
                 mode=row_mode,
+                overdue_kind=overdue_kind,
+                overdue_elapsed_label=overdue_elapsed_label,
+                overdue_threshold_hours=overdue_threshold_hours,
             )
         )
+
+    overdue_internal_count = sum(
+        1 for row in mode_beds if row.overdue_kind == OVERDUE_KIND_INTERNAL
+    )
+    overdue_regulation_count = sum(
+        1 for row in mode_beds if row.overdue_kind == OVERDUE_KIND_REGULATION
+    )
+    overdue_total_count = overdue_internal_count + overdue_regulation_count
 
     unit_map = {row.unit_key: row.unit_label for row in mode_beds}
     unit_options = sorted(unit_map.items(), key=lambda item: item[1].casefold())
@@ -355,6 +426,9 @@ def list_available_beds(
     if unit_filter:
         filtered = [row for row in filtered if row.unit_key == unit_filter]
 
+    if overdue_only:
+        filtered = [row for row in filtered if row.overdue_kind is not None]
+
     filtered.sort(
         key=lambda row: (
             row.unit_label.casefold(),
@@ -369,4 +443,7 @@ def list_available_beds(
         beds=filtered,
         unit_options=unit_options,
         situation_options=situation_options,
+        overdue_total_count=overdue_total_count,
+        overdue_internal_count=overdue_internal_count,
+        overdue_regulation_count=overdue_regulation_count,
     )

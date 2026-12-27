@@ -866,3 +866,86 @@ def test_rejects_run_with_multiple_captured_at_instants() -> None:
     result = list_available_beds(mode=MODE_ADULTO)
     assert result.run_id == old_run.pk
     assert [b.bed for b in result.beds] == ["1A-OLD"]
+
+
+def test_overdue_reservations_emphasized_and_filterable(client) -> None:
+    from django.utils import timezone
+
+    now = timezone.now()
+    captured_at = now - timedelta(minutes=10)
+    run = _make_run(captured_at=captured_at, status="succeeded")
+
+    _make_snapshot(
+        run=run,
+        captured_at=captured_at,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-INT-OLD",
+        bed_status=BedStatus.RESERVED,
+        nome="RESERVA INTERNA",
+        source_movement_at=now - timedelta(hours=52, minutes=15),
+    )
+    _make_snapshot(
+        run=run,
+        captured_at=captured_at,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-REG-OLD",
+        bed_status=BedStatus.RESERVED,
+        nome="RESERVA REGULAÇÃO",
+        source_movement_at=now - timedelta(hours=31, minutes=5),
+    )
+    _make_snapshot(
+        run=run,
+        captured_at=captured_at,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-INT-OK",
+        bed_status=BedStatus.RESERVED,
+        nome="RESERVA INTERNA",
+        source_movement_at=now - timedelta(hours=12),
+    )
+    _make_snapshot(
+        run=run,
+        captured_at=captured_at,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-VAGO",
+        bed_status=BedStatus.EMPTY,
+        nome="DESOCUPADO",
+        source_movement_at=now - timedelta(hours=80),
+    )
+    _pad_sectors_to_minimum(run=run, captured_at=captured_at, existing_sectors=1)
+
+    user = _make_user("user_overdue")
+    client.force_login(user)
+
+    resp = client.get(
+        reverse("bed_management:index"),
+        {"mode": MODE_ADULTO, "tab": "disponiveis"},
+    )
+    assert resp.status_code == 200
+    body = resp.content.decode()
+    assert 'data-testid="overdue-reservations-bar"' in body
+    assert "2 reservas acima do prazo" in body
+    assert "1 Interna &gt; 48h" in body
+    assert "1 Regulação &gt; 24h" in body
+    assert "bed-row-overdue-internal" in body
+    assert "bed-row-overdue-regulation" in body
+    assert 'data-testid="bed-overdue-badge"' in body
+    assert "52h (limite 48h)" in body
+    assert "31h (limite 24h)" in body
+    assert "1A-INT-OK" in body
+    assert "1A-VAGO" in body
+
+    filtered_resp = client.get(
+        reverse("bed_management:index"),
+        {"mode": MODE_ADULTO, "tab": "disponiveis", "prazo": "vencido"},
+    )
+    assert filtered_resp.status_code == 200
+    filtered_body = filtered_resp.content.decode()
+    assert "1A-INT-OLD" in filtered_body
+    assert "1A-REG-OLD" in filtered_body
+    assert "1A-INT-OK" not in filtered_body
+    assert "1A-VAGO" not in filtered_body
+    assert "Mostrar todos" in filtered_body

@@ -460,6 +460,7 @@ def bed_management_index(request: HttpRequest) -> HttpResponse:
     active_tab = _normalize_tab(request.GET.get("tab"))
     selected_situation = (request.GET.get("situacao") or "").strip()
     selected_unit = (request.GET.get("unidade") or "").strip()
+    overdue_only = (request.GET.get("prazo") or "").strip().lower() == "vencido"
 
     available_result = None
     transfers_result = None
@@ -469,6 +470,7 @@ def bed_management_index(request: HttpRequest) -> HttpResponse:
             mode=mode,
             situation=selected_situation or None,
             unit=selected_unit or None,
+            overdue_only=overdue_only,
         )
     else:
         can_write = policy.can_write_bed_management(request.user)
@@ -485,6 +487,7 @@ def bed_management_index(request: HttpRequest) -> HttpResponse:
         "tab_transfers": TAB_TRANSFERS,
         "selected_situation": selected_situation,
         "selected_unit": selected_unit,
+        "overdue_only": overdue_only,
         "available_result": available_result,
         "transfers_result": transfers_result,
         "status_choices": STATUS_FILTER_CHOICES,
