@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from django.db.models import Count, Exists, Min, OuterRef, Q
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from apps.bed_management.sectors import classify_sector_mode, normalize_mode
@@ -22,7 +22,6 @@ from apps.census.models import (
 )
 from apps.census.occupancy import _OPERATIONAL_MARKERS
 from apps.census.services import (
-    MINIMUM_CENSUS_SECTORS,
     resolve_single_census_run,
     validate_snapshot_completeness,
 )
@@ -136,59 +135,63 @@ def _format_movement(snapshot: CensusSnapshot) -> str:
 def _resolve_latest_accepted_census() -> tuple[IngestionRun, datetime] | None:
     """Return the latest accepted ``census_extraction`` run and its instant.
 
-    Enforces single capture instant, ``MINIMUM_CENSUS_SECTORS`` completeness
-    via ``validate_snapshot_completeness``, and single-run provenance on the
-    photograph via ``resolve_single_census_run``.
+    Walks backward over ``CensusSnapshot.captured_at`` using the existing
+    ``census_captured_idx`` index instead of aggregating across the full
+    ``IngestionRun``/``CensusSnapshot`` history. Enforces completeness via
+    ``validate_snapshot_completeness``, single-run provenance via
+    ``resolve_single_census_run``, succeeded ``census_extraction`` status
+    without failed ``census_persistence``, and a single capture instant per run.
     """
     failed_persistence = IngestionRunStageMetric.objects.filter(
         run_id=OuterRef("pk"),
         stage_name="census_persistence",
         status="failed",
     )
-    candidates_qs = (
-        IngestionRun.objects.filter(
-            intent=_CENSUS_EXTRACTION_INTENT,
-            status="succeeded",
-        )
-        .filter(~Exists(failed_persistence))
-        .annotate(
-            photo_captured_at=Min("census_snapshots__captured_at"),
-            capture_instant_count=Count(
-                "census_snapshots__captured_at", distinct=True
-            ),
-            distinct_sector_count=Count(
-                "census_snapshots__setor",
-                filter=~Q(census_snapshots__setor=""),
-                distinct=True,
-            ),
-        )
-        .filter(
-            photo_captured_at__isnull=False,
-            capture_instant_count=1,
-            distinct_sector_count__gte=MINIMUM_CENSUS_SECTORS,
-        )
-        .order_by("-photo_captured_at", "-pk")
-    )
-
-    batch_size = 10
-    offset = 0
+    cursor: datetime | None = None
     while True:
-        batch = list(candidates_qs[offset : offset + batch_size])
-        if not batch:
+        ts_qs = CensusSnapshot.objects.all()
+        if cursor is not None:
+            ts_qs = ts_qs.filter(captured_at__lt=cursor)
+        captured_at = (
+            ts_qs.order_by("-captured_at")
+            .values_list("captured_at", flat=True)
+            .first()
+        )
+        if captured_at is None:
             return None
-        offset += len(batch)
+        cursor = captured_at
 
-        for run in batch:
-            captured_at: datetime | None = getattr(run, "photo_captured_at", None)
-            if captured_at is None:
-                continue
-            photograph = CensusSnapshot.objects.filter(captured_at=captured_at)
-            coverage = validate_snapshot_completeness(photograph)
-            if not coverage["accepted"]:
-                continue
-            if resolve_single_census_run(photograph) != run.pk:
-                continue
-            return run, captured_at
+        photograph = CensusSnapshot.objects.filter(captured_at=captured_at)
+        coverage = validate_snapshot_completeness(photograph)
+        if not coverage["accepted"]:
+            continue
+
+        run_id = resolve_single_census_run(photograph)
+        if run_id is None:
+            continue
+
+        run = (
+            IngestionRun.objects.filter(
+                pk=run_id,
+                intent=_CENSUS_EXTRACTION_INTENT,
+                status="succeeded",
+            )
+            .filter(~Exists(failed_persistence))
+            .first()
+        )
+        if run is None:
+            continue
+
+        instants = list(
+            CensusSnapshot.objects.filter(ingestion_run_id=run.pk)
+            .order_by()
+            .values_list("captured_at", flat=True)
+            .distinct()[:2]
+        )
+        if instants != [captured_at]:
+            continue
+
+        return run, captured_at
 
 
 def latest_accepted_census_run() -> IngestionRun | None:

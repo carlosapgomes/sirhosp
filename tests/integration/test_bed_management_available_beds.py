@@ -949,3 +949,98 @@ def test_overdue_reservations_emphasized_and_filterable(client) -> None:
     assert "1A-INT-OK" not in filtered_body
     assert "1A-VAGO" not in filtered_body
     assert "Mostrar todos" in filtered_body
+
+
+def test_latest_accepted_census_resolution_uses_bounded_index_queries_without_group_by() -> None:
+    t_base = datetime(2026, 12, 25, 6, 0, tzinfo=BAHIA_TZ)
+    latest_run: IngestionRun | None = None
+    for idx in range(3):
+        captured_at = t_base + timedelta(hours=idx)
+        run = _make_run(captured_at=captured_at, status="succeeded")
+        _make_snapshot(
+            run=run,
+            captured_at=captured_at,
+            setor_codigo="640",
+            setor="ENF 1A",
+            leito=f"1A-{idx}",
+            bed_status=BedStatus.EMPTY,
+            nome="DESOCUPADO",
+        )
+        _pad_sectors_to_minimum(run=run, captured_at=captured_at, existing_sectors=1)
+        latest_run = run
+
+    assert latest_run is not None
+    with CaptureQueriesContext(connection) as ctx:
+        resolved = latest_accepted_census_run()
+
+    assert resolved is not None and resolved.pk == latest_run.pk
+    assert len(ctx) <= 6
+    assert not any("GROUP BY" in q["sql"].upper() for q in ctx)
+
+
+def test_latest_accepted_census_falls_back_and_returns_none_when_exhausted() -> None:
+    t_old = datetime(2026, 12, 26, 8, 0, tzinfo=BAHIA_TZ)
+    t_wrong_intent = datetime(2026, 12, 26, 9, 0, tzinfo=BAHIA_TZ)
+    t_mixed = datetime(2026, 12, 26, 10, 0, tzinfo=BAHIA_TZ)
+    t_failed_stage = datetime(2026, 12, 26, 11, 0, tzinfo=BAHIA_TZ)
+    t_incomplete = datetime(2026, 12, 26, 12, 0, tzinfo=BAHIA_TZ)
+
+    # First verify None when no accepted census exists at all.
+    wrong_intent_run = _make_run(
+        captured_at=t_wrong_intent, status="succeeded", intent="patient_admission"
+    )
+    _pad_sectors_to_minimum(
+        run=wrong_intent_run, captured_at=t_wrong_intent, existing_sectors=0
+    )
+
+    other_run = _make_run(captured_at=t_mixed, status="succeeded")
+    _make_snapshot(
+        run=None,
+        captured_at=t_mixed,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-NULL",
+        bed_status=BedStatus.EMPTY,
+        nome="DESOCUPADO",
+    )
+    _pad_sectors_to_minimum(run=other_run, captured_at=t_mixed, existing_sectors=1)
+
+    failed_stage_run = _make_run(captured_at=t_failed_stage, status="succeeded")
+    IngestionRunStageMetric.objects.create(
+        run=failed_stage_run,
+        stage_name="census_persistence",
+        started_at=t_failed_stage,
+        finished_at=t_failed_stage + timedelta(seconds=30),
+        status="failed",
+    )
+    _pad_sectors_to_minimum(
+        run=failed_stage_run, captured_at=t_failed_stage, existing_sectors=0
+    )
+
+    incomplete_run = _make_run(captured_at=t_incomplete, status="succeeded")
+    _make_snapshot(
+        run=incomplete_run,
+        captured_at=t_incomplete,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-INC",
+        bed_status=BedStatus.EMPTY,
+        nome="DESOCUPADO",
+    )
+
+    assert latest_accepted_census_run() is None
+
+    accepted_run = _make_run(captured_at=t_old, status="succeeded")
+    _make_snapshot(
+        run=accepted_run,
+        captured_at=t_old,
+        setor_codigo="640",
+        setor="ENF 1A",
+        leito="1A-OK",
+        bed_status=BedStatus.EMPTY,
+        nome="DESOCUPADO",
+    )
+    _pad_sectors_to_minimum(run=accepted_run, captured_at=t_old, existing_sectors=1)
+
+    resolved = latest_accepted_census_run()
+    assert resolved is not None and resolved.pk == accepted_run.pk
